@@ -20,6 +20,11 @@ type Proxy struct {
 	LastUsed  int64  `json:"last_used"`
 	LastError string `json:"last_error"`
 	CreatedAt int64  `json:"created_at"`
+	// SourceID>0 表示这条是「API 提取源」自动拉进来的（见 proxy_source.go），
+	// 过期、失败或被禁用时由提取源删掉并补新的；0 = 手工添加。
+	SourceID int64 `json:"source_id"`
+	// ExpiresAt 是自动代理的到期时刻（unix 秒），0 = 不过期。
+	ExpiresAt int64 `json:"expires_at"`
 }
 
 var (
@@ -40,7 +45,8 @@ var (
 // UPDATE 期间 rows.Next() 完全可能返回 SQLITE_BUSY，所以"偶发"就是这么来的。
 func loadProxies() {
 	rows, err := getDB().Query(`SELECT id, name, url, enabled, weight, fail_count,
-        COALESCE(last_used,0), COALESCE(last_error,''), created_at FROM proxies ORDER BY id`)
+        COALESCE(last_used,0), COALESCE(last_error,''), created_at,
+        COALESCE(source_id,0), COALESCE(expires_at,0) FROM proxies ORDER BY id`)
 	if err != nil {
 		logf("[proxy] 读取失败，保留上一次的代理池: %v", err)
 		return
@@ -51,7 +57,7 @@ func loadProxies() {
 		var p Proxy
 		var enabled int
 		if err := rows.Scan(&p.ID, &p.Name, &p.URL, &enabled, &p.Weight, &p.FailCount,
-			&p.LastUsed, &p.LastError, &p.CreatedAt); err != nil {
+			&p.LastUsed, &p.LastError, &p.CreatedAt, &p.SourceID, &p.ExpiresAt); err != nil {
 			logf("[proxy] 有行读不出来，保留上一次的代理池: %v", err)
 			return
 		}
@@ -80,6 +86,10 @@ const proxyFailThreshold = 5
 // cooldownMin<=0 表示关掉冷却，退回"熔断即永久除名"的旧行为。
 func proxyUsable(p Proxy, now int64, cooldownMin int) bool {
 	if !p.Enabled {
+		return false
+	}
+	// 到期的自动代理在被提取源清掉之前也不能再选：提取商那边多半已经回收了这个出口。
+	if p.ExpiresAt > 0 && now >= p.ExpiresAt {
 		return false
 	}
 	if p.FailCount < proxyFailThreshold {
@@ -320,11 +330,13 @@ func recordProxyResult(id int64, success bool, errStr string) {
 		_, _ = getDB().Exec(`UPDATE proxies SET fail_count=fail_count+1, last_used=?, last_error=? WHERE id=?`,
 			now, errStr, id)
 	}
+	fromSource := false
 	proxyMu.Lock()
 	for i := range proxyCache {
 		if proxyCache[i].ID != id {
 			continue
 		}
+		fromSource = proxyCache[i].SourceID > 0
 		proxyCache[i].LastUsed = now
 		if success {
 			proxyCache[i].FailCount = 0
@@ -336,6 +348,10 @@ func recordProxyResult(id int64, success bool, errStr string) {
 		break
 	}
 	proxyMu.Unlock()
+	// 自动代理失败后马上让提取源看一眼：够了失败次数就换掉，不用等下一轮定时。
+	if fromSource && !success {
+		kickProxySources()
+	}
 }
 
 // CRUD ───────────────────────────────────────────────────────────────────────
@@ -412,9 +428,11 @@ func proxyUpdate(id int64, name, url string, enabled *bool, weight *int) error {
 }
 
 func proxyDelete(id int64) error {
+	url := proxyURLByID(id)
 	_, err := getDB().Exec(`DELETE FROM proxies WHERE id=?`, id)
 	if err == nil {
 		loadProxies()
+		dropProxyRuntime(id, url)
 	}
 	return err
 }

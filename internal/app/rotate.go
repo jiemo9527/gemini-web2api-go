@@ -65,6 +65,15 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 	if a.ProxyID > 0 {
 		proxyURL = proxyURLByID(a.ProxyID)
 	}
+	// 绑定的出口没了（自动代理过期被换掉很常见）或还没绑：池子里有代理就借一个出去，
+	// 不能悄悄走直连 —— 配了代理池就是不想让上游看到本机 IP。
+	if proxyURL == "" {
+		u, err := keepaliveProxyURL()
+		if err != nil {
+			return defaultRotateInterval, nil, err
+		}
+		proxyURL = u
+	}
 
 	cookie := a.Cookie
 	var names []string

@@ -642,9 +642,62 @@ const pages = {
   },
 
   proxies: async () => {
-    const data = await api('api/proxies');
+    const [data, srcData] = await Promise.all([api('api/proxies'), api('api/proxy-sources')]);
+    const sources = srcData.items || [];
+    const srcName = {};
+    sources.forEach(s => { srcName[s.id] = s.name; });
     return `
-      <div class="panel page-fill">
+      <div class="panel">
+        <h2>API 提取源
+          <span class="controls"><button class="btn" onclick="addProxySource()">+ 添加提取源</button></span>
+        </h2>
+        <details class="note">
+          <summary>自动从代理商的提取 API 拿 IP，到期 / 失败自动换</summary>
+          <div class="body">
+            填一个返回 <code>ip:port</code> 列表的提取链接（纯文本每行一个，或 JSON；也认
+            <code>ip:port:user:pass</code>、<code>user:pass@ip:port</code>）。后台每 30 秒巡检：
+            自动代理<b>到期</b>、<b>连续失败达到阈值</b>或被手动禁用就删掉，再调 API 补到「维持数量」。
+            开了「验活」的话，新 IP 先经它访问一次 gemini.google.com，不通或被 Google 拦的直接丢弃。<br><br>
+            配了启用中的提取源后，即使池子暂时为空也<b>不会退回直连</b>（除非在设置里打开「无可用代理时退回直连」）。
+            提取 API 本身直连调用，代理商要求白名单的话加本机出口 IP。
+          </div>
+        </details>
+        <div class="table-scroll">
+          <table>
+            <colgroup>
+              <col style="width:56px"><col style="width:120px"><col>
+              <col style="width:88px"><col style="width:96px"><col style="width:84px">
+              <col style="width:150px"><col style="width:440px">
+            </colgroup>
+            <thead><tr>
+              <th class="nw">ID</th><th class="nw">名称</th><th>提取 API</th><th class="nw">状态</th>
+              <th class="nw">在池 / 维持</th><th class="nw">有效期</th><th class="nw">最近提取</th><th class="nw">操作</th>
+            </tr></thead>
+            <tbody>${sources.map(s => `
+              <tr>
+                <td class="num nw">${s.id}</td>
+                <td class="truncate" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</td>
+                <td class="pre truncate" title="${escapeHtml(s.api_url)}">${escapeHtml(maskSecretURL(s.api_url))}</td>
+                <td class="nw">${s.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}</td>
+                <td class="num nw">${s.active < s.pool_size && s.enabled ? '<span class="badge warn">' + s.active + ' / ' + s.pool_size + '</span>' : s.active + ' / ' + s.pool_size}</td>
+                <td class="nw">${s.ttl_sec > 0 ? fmtDuration(s.ttl_sec) : t('不过期')}</td>
+                <td class="pre truncate" title="${escapeHtml(s.last_error || '')}">${s.last_fetch ? fmtAgoTs(s.last_fetch) : '—'}${s.last_error ? ' <span class="badge fail">' + escapeHtml(s.last_error) + '</span>' : ''}</td>
+                <td class="nw">
+                  <span class="actions">
+                    <button class="btn muted" onclick="refreshProxySource(${s.id}, false)">立即补齐</button>
+                    <button class="btn muted" onclick="refreshProxySource(${s.id}, true)">换一批</button>
+                    <button class="btn muted" onclick="testProxySource(${s.id})">测试</button>
+                    <button class="btn muted" onclick="editProxySource(${s.id})">编辑</button>
+                    <button class="btn muted" onclick="toggleProxySource(${s.id})">${s.enabled ? '禁用' : '启用'}</button>
+                    <button class="btn danger" onclick="delProxySource(${s.id})">删除</button>
+                  </span>
+                </td>
+              </tr>`).join('') || '<tr><td colspan="8" class="empty">还没有提取源。代理商给的是提取链接就点「+ 添加提取源」。</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel page-fill" style="height:auto; min-height:320px">
         <h2>代理池
           <span class="controls"><button class="btn" onclick="addProxy()">+ 添加代理</button></span>
         </h2>
@@ -663,20 +716,21 @@ const pages = {
         <div class="table-scroll">
           <table>
             <colgroup>
-              <col style="width:56px"><col style="width:150px"><col>
-              <col style="width:88px"><col style="width:80px"><col style="width:200px">
-              <col style="width:186px">
+              <col style="width:56px"><col style="width:180px"><col>
+              <col style="width:88px"><col style="width:160px"><col style="width:64px"><col style="width:180px">
+              <col style="width:200px">
             </colgroup>
             <thead><tr>
               <th class="nw">ID</th><th class="nw">名称</th><th>代理 URL</th><th class="nw">状态</th>
-              <th class="nw">失败</th><th class="nw">最近错误</th><th class="nw">操作</th>
+              <th class="nw">来源 / 到期</th><th class="nw">失败</th><th class="nw">最近错误</th><th class="nw">操作</th>
             </tr></thead>
             <tbody>${(data.items || []).map(p => `
               <tr>
                 <td class="num nw">${p.id}</td>
                 <td class="truncate" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</td>
-                <td class="pre truncate" title="${escapeHtml(p.url)}">${escapeHtml(p.url)}</td>
+                <td class="pre truncate" title="${escapeHtml(maskProxyAuth(p.url))}">${escapeHtml(maskProxyAuth(p.url))}</td>
                 <td class="nw">${p.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}</td>
+                <td class="nw">${p.source_id ? '<span class="badge muted" title="' + escapeHtml(srcName[p.source_id] || '') + '">' + t('自动') + ' #' + p.source_id + '</span> ' + (p.expires_at ? fmtLeftTs(p.expires_at) : '') : '<span class="muted">' + t('手工') + '</span>'}</td>
                 <td class="num nw">${p.fail_count > 0 ? '<span class="badge fail">' + p.fail_count + '</span>' : p.fail_count}</td>
                 <td class="pre truncate" title="${escapeHtml(t(p.last_error || ''))}">${escapeHtml(t(p.last_error) || '—')}</td>
                 <td class="nw">
@@ -686,7 +740,7 @@ const pages = {
                     <button class="btn danger" onclick="delProxy(${p.id})">删除</button>
                   </span>
                 </td>
-              </tr>`).join('') || '<tr><td colspan="7" class="empty">还没有代理。点「+ 添加代理」加一个。</td></tr>'}
+              </tr>`).join('') || '<tr><td colspan="8" class="empty">还没有代理。点「+ 添加代理」加一个。</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -1282,6 +1336,150 @@ async function resetProxy(id) {
   await api('api/proxies/' + id + '/reset', { method: 'POST' });
   flash('已重置失败计数');
   await refreshPage();
+}
+
+// ─── API 提取源 ──────────────────────────────────────────────────────────
+// 提取链接里常带 password / key 之类的参数，列表里打码，编辑框里给原值。
+function maskSecretURL(u) {
+  return String(u || '').replace(/([?&](?:pass(?:word)?|pwd|key|token|secret|sign|apikey)=)[^&]*/gi, '$1***');
+}
+function maskProxyAuth(u) {
+  return String(u || '').replace(/(:\/\/[^:/@]+:)[^@]*@/, '$1***@');
+}
+// 弹窗 desc 按 HTML 插入：外部文本（提取 API 的报错、代理地址）先转义再换行。
+function escLines(lines) {
+  return lines.map(l => escapeHtml(String(l))).join('<br>');
+}
+function fmtDuration(sec) {
+  sec = Number(sec) || 0;
+  if (sec % 86400 === 0) return sec / 86400 + (LANG === 'en' ? 'd' : ' 天');
+  if (sec % 3600 === 0) return sec / 3600 + (LANG === 'en' ? 'h' : ' 小时');
+  if (sec % 60 === 0) return sec / 60 + (LANG === 'en' ? 'm' : ' 分钟');
+  return sec + (LANG === 'en' ? 's' : ' 秒');
+}
+function fmtAgoTs(ts) {
+  const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (d < 60) return d + (LANG === 'en' ? 's ago' : ' 秒前');
+  if (d < 3600) return Math.floor(d / 60) + (LANG === 'en' ? 'm ago' : ' 分钟前');
+  return Math.floor(d / 3600) + (LANG === 'en' ? 'h ago' : ' 小时前');
+}
+function fmtLeftTs(ts) {
+  const d = ts - Math.floor(Date.now() / 1000);
+  if (d <= 0) return '<span class="badge fail">' + t('已到期') + '</span>';
+  const txt = d < 3600 ? Math.ceil(d / 60) + (LANG === 'en' ? 'm left' : ' 分钟')
+                       : (d / 3600).toFixed(1) + (LANG === 'en' ? 'h left' : ' 小时');
+  return '<span class="muted" style="font-size:12px">' + txt + '</span>';
+}
+function proxySourceFields(s) {
+  s = s || {};
+  return [
+    { name: 'name', label: '名称', placeholder: 'udeal-jp', value: s.name || '', required: true },
+    { name: 'api_url', label: '提取 API', placeholder: 'http://api.example.com/iplist?num=1&...', value: s.api_url || '', required: true,
+      hint: '每次请求返回一批 ip:port（纯文本或 JSON）。建议每次只取 1 个，补货时会按缺口多次调用' },
+    { name: 'scheme', label: '代理协议', value: s.scheme || 'http',
+      options: [{ value: 'http', label: 'http' }, { value: 'https', label: 'https' },
+                { value: 'socks5', label: 'socks5' }, { value: 'socks5h', label: 'socks5h（远端解析 DNS）' }],
+      hint: '提取结果没带协议时用这个。返回里自带 protocol 字段或完整 URL 的以返回为准' },
+    { name: 'pool_size', label: '维持数量', value: String(s.pool_size || 3),
+      hint: '池子里始终保持多少个这个源的可用 IP（1-50）。每个 IP 是独立的限流 slot' },
+    { name: 'ttl_min', label: '有效期（分钟）', value: String(s.ttl_sec !== undefined ? Math.round(s.ttl_sec / 60) : 30),
+      hint: '按代理商套餐填（如 5 / 30 / 60）。到期自动换新；0 = 不按时间换，只在失败时换' },
+    { name: 'max_fails', label: '失败几次就换', value: String(s.max_fails || 2),
+      hint: '自动 IP 连续失败达到这个次数就丢掉换新（手工代理仍是 5 次熔断）' },
+    { name: 'verify', label: '入池前验活', value: s.verify === false ? '0' : '1',
+      options: [{ value: '1', label: '验活（推荐）' }, { value: '0', label: '不验活' }],
+      hint: '验活：新 IP 先经它访问一次 gemini.google.com，不通或被 Google 拦就丢弃，不进池子' },
+  ];
+}
+function proxySourceBody(d) {
+  return {
+    name: d.name, api_url: d.api_url, scheme: d.scheme,
+    pool_size: parseInt(d.pool_size, 10) || 0,
+    ttl_sec: Math.max(0, Math.round((parseFloat(d.ttl_min) || 0) * 60)),
+    max_fails: parseInt(d.max_fails, 10) || 0,
+    verify: d.verify === '1',
+  };
+}
+async function addProxySource() {
+  const data = await modalForm({
+    title: '添加提取源',
+    desc: '自动从代理商的提取 API 拿 IP 放进代理池，到期 / 失败自动替换。',
+    fields: proxySourceFields(),
+  });
+  if (!data) return;
+  const r = await fetch('api/proxy-sources', {
+    method: 'POST', credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(proxySourceBody(data)),
+  });
+  const j = await r.json();
+  if (j.error) return flash(t('添加失败：') + t(j.error));
+  flash(t('提取源已添加，后台正在补货'));
+  setTimeout(refreshPage, 3000);
+  await refreshPage();
+}
+async function editProxySource(id) {
+  const s = ((await api('api/proxy-sources')).items || []).find(x => x.id === id);
+  if (!s) return flash('提取源不存在');
+  const data = await modalForm({ title: '编辑提取源 #' + id, fields: proxySourceFields(s), submitText: '保存' });
+  if (!data) return;
+  const r = await fetch('api/proxy-sources/' + id, {
+    method: 'PATCH', credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(proxySourceBody(data)),
+  });
+  const j = await r.json();
+  if (j.error) return flash(t('保存失败：') + t(j.error));
+  flash('已保存');
+  await refreshPage();
+}
+async function delProxySource(id) {
+  const ok = await modalConfirm({
+    title: '删除提取源',
+    desc: `确定删除提取源 #${id}？它拉进来的自动 IP 会一起移除。`,
+    confirmText: '删除', danger: true,
+  });
+  if (!ok) return;
+  await api('api/proxy-sources/' + id, { method: 'DELETE' });
+  flash('已删除');
+  await refreshPage();
+}
+async function toggleProxySource(id) {
+  await api('api/proxy-sources/' + id + '/toggle', { method: 'POST' });
+  await refreshPage();
+}
+async function refreshProxySource(id, rotate) {
+  if (rotate) {
+    const ok = await modalConfirm({
+      title: '换一批 IP',
+      desc: `移除提取源 #${id} 当前所有自动 IP 并重新提取。正在用这些 IP 的请求不受影响，账号会改绑到新 IP。`,
+      confirmText: '换一批',
+    });
+    if (!ok) return;
+  }
+  flash(rotate ? '正在换一批…' : '正在提取…');
+  const j = await api('api/proxy-sources/' + id + '/' + (rotate ? 'rotate' : 'refresh'), { method: 'POST' });
+  const r = j.result || {};
+  let msg = (LANG === 'en' ? `Added ${r.added || 0}/${Math.max(0, r.need || 0)}, API calls ${r.calls || 0}`
+                           : `补入 ${r.added || 0}/${Math.max(0, r.need || 0)}，调用 API ${r.calls || 0} 次`);
+  if (j.error) msg += '；' + t(j.error);
+  if ((r.rejected || []).length) {
+    await modalConfirm({ title: rotate ? '换一批结果' : '提取结果',
+      desc: escLines([msg, '', t('丢弃：')].concat(r.rejected)), confirmText: '知道了' });
+  } else {
+    flash(msg);
+  }
+  await refreshPage();
+}
+async function testProxySource(id) {
+  flash('正在调用提取 API…');
+  const j = await api('api/proxy-sources/' + id + '/test', { method: 'POST' });
+  await modalConfirm({
+    title: '测试提取 API #' + id,
+    desc: j.ok ? escLines([t('解析到') + ' ' + j.proxies.length + ' ' + t('个代理（未入池）：')].concat(j.proxies))
+               : escLines([t('失败：') + (j.error || '')]),
+    confirmText: '知道了',
+  });
 }
 // Cookie 池 ────────────────────────────────────────────────────────────────
 
@@ -2152,7 +2350,8 @@ async function doLogin() {
 // 匿名每小时 60 次，所以成功结果缓存 6 小时；失败不缓存，下次打开面板再试。
 // 不做一键自更新：Docker 部署换容器里的文件重启就没了，Windows 也覆盖不了运行中的 exe，
 // 所以只给出按部署方式的现成命令和下载链接。
-const REPO = 'zexadev/gemini-web2api-go';
+// fork：更新检查看本仓 release（上游的新版要先合并进来才能用上 API 提取源）
+const REPO = 'jiemo9527/gemini-web2api-go';
 const REPO_URL = 'https://github.com/' + REPO;
 const UPD_TTL_MS = 6 * 3600 * 1000;
 let CURRENT_VERSION = '';
@@ -2460,6 +2659,42 @@ const I18N_EN = {
   '最后': 'Last',
   '服务端实际使用的模型与请求的不一致': 'The model actually used by the server differs from the one requested',
   '+ 添加代理': '+ Add proxy',
+  'API 提取源': 'API extraction sources',
+  '+ 添加提取源': '+ Add source',
+  '添加提取源': 'Add extraction source',
+  '自动从代理商的提取 API 拿 IP，到期 / 失败自动换': 'Pull IPs from a provider extraction API; auto-replace on expiry / failure',
+  '提取 API': 'Extraction API',
+  '在池 / 维持': 'Active / target',
+  '有效期': 'TTL',
+  '最近提取': 'Last fetch',
+  '立即补齐': 'Refill now',
+  '换一批': 'Rotate all',
+  '不过期': 'never',
+  '来源 / 到期': 'Source / expiry',
+  '自动': 'Auto',
+  '手工': 'Manual',
+  '已到期': 'expired',
+  '维持数量': 'Pool size',
+  '代理协议': 'Proxy scheme',
+  '有效期（分钟）': 'TTL (minutes)',
+  '失败几次就换': 'Replace after N failures',
+  '入池前验活': 'Verify before use',
+  '验活（推荐）': 'Verify (recommended)',
+  '不验活': 'No verification',
+  '删除提取源': 'Delete source',
+  '换一批 IP': 'Rotate IPs',
+  '提取结果': 'Fetch result',
+  '换一批结果': 'Rotate result',
+  '丢弃：': 'Discarded:',
+  '解析到': 'Parsed',
+  '个代理（未入池）：': 'proxies (not added):',
+  '失败：': 'Failed: ',
+  '知道了': 'OK',
+  '提取源已添加，后台正在补货': 'Source added, refilling in background',
+  '正在提取…': 'Fetching…',
+  '正在换一批…': 'Rotating…',
+  '正在调用提取 API…': 'Calling extraction API…',
+  '还没有提取源。代理商给的是提取链接就点「+ 添加提取源」。': 'No extraction sources yet. If your provider gives you an extraction URL, click "+ Add source".',
   '每个代理是一个独立 IP slot': 'Each proxy is an independent IP slot',
   '名称': 'Name',
   '代理 URL': 'Proxy URL',

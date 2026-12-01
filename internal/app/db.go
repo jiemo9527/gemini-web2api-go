@@ -28,6 +28,25 @@ CREATE TABLE IF NOT EXISTS proxies (
     fail_count   INTEGER NOT NULL DEFAULT 0,
     last_used    INTEGER,
     last_error   TEXT,
+    created_at   INTEGER NOT NULL,
+    source_id    INTEGER NOT NULL DEFAULT 0,
+    expires_at   INTEGER NOT NULL DEFAULT 0
+);
+
+-- API 提取源：定时请求一个返回 ip:port 列表的 URL，把结果当自动代理放进 proxies。
+CREATE TABLE IF NOT EXISTS proxy_sources (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    api_url      TEXT NOT NULL,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    scheme       TEXT NOT NULL DEFAULT 'http',
+    pool_size    INTEGER NOT NULL DEFAULT 3,
+    ttl_sec      INTEGER NOT NULL DEFAULT 1800,
+    max_fails    INTEGER NOT NULL DEFAULT 2,
+    verify       INTEGER NOT NULL DEFAULT 1,
+    last_fetch   INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT NOT NULL DEFAULT '',
+    fetch_count  INTEGER NOT NULL DEFAULT 0,
     created_at   INTEGER NOT NULL
 );
 
@@ -174,6 +193,9 @@ func getDB() *dbx {
 		// authuser 列三种库的老库都要补：缺这一列时查账号的 SELECT 整条失败、池子直接空掉。
 		// 这句语法三种库通用，已有该列时报错忽略。
 		_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN authuser INTEGER NOT NULL DEFAULT 0`)
+		// 代理池的自动代理两列（API 提取源），老库补上；三种库语法通用，已有时报错忽略。
+		_, _ = conn.Exec(`ALTER TABLE proxies ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0`)
+		_, _ = conn.Exec(`ALTER TABLE proxies ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`)
 		db = conn
 		dbw = &dbx{conn}
 		logf("[db] opened dialect=%d driver=%s", curDialect, driver)

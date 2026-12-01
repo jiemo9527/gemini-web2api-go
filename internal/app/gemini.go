@@ -379,6 +379,14 @@ func acquireSlot(preferProxyID int64) (Proxy, bool, error) {
 	proxyMu.RLock()
 	hasProxies := len(proxyCache) > 0
 	proxyMu.RUnlock()
+	// 配了 API 提取源但池子暂时空了（全部到期、提取 API 出错）：仍按「配了代理池」处理，
+	// 返回 proxy_unavailable 而不是退回直连暴露本机 IP（除非开了 fallback_direct）。
+	if !hasProxies && anyProxySourceEnabled() {
+		kickProxySources()
+		if !rtCfg().FallbackDirect {
+			return Proxy{}, false, fmt.Errorf("proxy_unavailable: API 提取源还没补到可用出口")
+		}
+	}
 
 	if hasProxies && preferProxyID > 0 && rtCfg().StrictProxyBinding {
 		// 严格绑定：只认这个号绑的出口，满了/冷却中就报错让调用方换号，不换 IP。
