@@ -375,6 +375,11 @@ func (e *RateLimitError) Error() string {
 //
 // 调用方拿到 (proxy, ok=true) 必须配 deferred releaseSlot()。
 func acquireSlot(preferProxyID int64) (Proxy, bool, error) {
+	return acquireSlotAvoid(preferProxyID, nil)
+}
+
+// acquireSlotAvoid 同 acquireSlot，但跳过 avoid 里的出口（本次请求已经连不上的）。
+func acquireSlotAvoid(preferProxyID int64, avoid map[int64]bool) (Proxy, bool, error) {
 	// 1. 先试代理池（如果配了）
 	proxyMu.RLock()
 	hasProxies := len(proxyCache) > 0
@@ -388,6 +393,9 @@ func acquireSlot(preferProxyID int64) (Proxy, bool, error) {
 		}
 	}
 
+	if avoid[preferProxyID] {
+		preferProxyID = 0 // 绑定的出口本次已经连不上，别再优先它（严格绑定下也一样：死出口绑着没意义）
+	}
 	if hasProxies && preferProxyID > 0 && rtCfg().StrictProxyBinding {
 		// 严格绑定：只认这个号绑的出口，满了/冷却中就报错让调用方换号，不换 IP。
 		// 绑定已失效（代理删了或手动禁用）时往下照常轮询，调用方会重绑。
@@ -399,7 +407,7 @@ func acquireSlot(preferProxyID int64) (Proxy, bool, error) {
 		}
 	}
 	if hasProxies {
-		if p, ok, reason := pickProxyPreferring(preferProxyID); ok {
+		if p, ok, reason := pickProxyPreferring(preferProxyID, avoid); ok {
 			return p, true, nil
 		} else if !rtCfg().FallbackDirect {
 			if reason == "unavailable" {
@@ -430,6 +438,10 @@ func acquireSlot(preferProxyID int64) (Proxy, bool, error) {
 // 一个请求最多试几个 cookie。池子大时挨个试到底会让失败请求拖很久，
 // 而连试 3 个都不行基本说明是池子整体的问题，不是撞上个别坏号。
 const maxCookieTries = 3
+
+// 一个请求里因为出口代理连不上而换出口的次数上限。提取代理批量过期时池子里
+// 可能连着几个都是死的，换 3 次还不行就让提取源去补，别把一个请求拖太久。
+const maxProxyRetries = 3
 
 // releaseSlot 释放占用。proxyID=0 表示直连。
 func releaseSlot(proxyID int64) {
@@ -501,8 +513,16 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 	exclude := map[int64]bool{}
 	var res *StreamResult
 	var err error
+	proxyRetries := 0
+	avoid := map[int64]bool{} // 本次请求里连不上的出口
 	for try := 0; try < maxCookieTries; try++ {
-		next, nextErr := streamGenerateOnce(prompt, latest, mc, pending, onDelta, onReasoning, exclude)
+		next, nextErr := streamGenerateOnceAvoid(prompt, latest, mc, pending, onDelta, onReasoning, exclude, avoid)
+		// 换出口重试时池子已经没有别的可用出口：报上一次真实的代理错误（哪个出口、怎么坏的），
+		// 而不是笼统的 proxy_unavailable。
+		if proxyRetries > 0 && nextErr != nil && strings.Contains(nextErr.Error(), "proxy_unavailable") && isProxyError(err) {
+			kickProxySources()
+			return res, fmt.Errorf("%w（池子里没有别的可用出口了，已通知提取源补货）", err)
+		}
 		var exhausted *ModelDowngradedError
 		if try > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
 			// 换号时已经没号可挑：报上一个号真实的降级（带自报模型名），补上解冻时间
@@ -513,6 +533,18 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 			return res, err
 		}
 		res, err = next, nextErr
+		// 出口代理连不上：那个出口已经在 recordProxyResult 里熔断了，同一个号换个出口再来。
+		// 不占换号的次数；已经往客户端吐过内容就不能重来。
+		if isProxyError(err) && proxyRetries < maxProxyRetries &&
+			(res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) {
+			proxyRetries++
+			if res != nil && res.ProxyID > 0 {
+				avoid[res.ProxyID] = true
+			}
+			logf("[proxy] 出口连不上，换一个出口重试（%d/%d）", proxyRetries, maxProxyRetries)
+			try--
+			continue
+		}
 		if !retryOnAnotherAccount(res, err, mc, exclude) {
 			return res, err
 		}
@@ -522,6 +554,11 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 
 func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), exclude map[int64]bool) (*StreamResult, error) {
+	return streamGenerateOnceAvoid(prompt, latest, mc, pending, onDelta, onReasoning, exclude, nil)
+}
+
+func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pendingUpload,
+	onDelta, onReasoning func(string), exclude map[int64]bool, avoid map[int64]bool) (*StreamResult, error) {
 	var files []fileRef
 
 	// 先挑号，再按它上次绑的出口挑代理 —— 同一个账号要尽量固定从同一个 IP 出去，
@@ -564,7 +601,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	}
 
 	// 通过限流器拿一个 slot（代理或直连）。所有 slot 满 → 直接 429。
-	p, slotOK, slotErr := acquireSlot(preferProxy)
+	p, slotOK, slotErr := acquireSlotAvoid(preferProxy, avoid)
 	// strict_proxy_binding：这个号绑的出口用不上，就换一个号（它有自己的出口），不换 IP。
 	// 换不到号就报绑定出口不可用（429），不能落到 pickAccountForModel 的「全池降级」那个错。
 	var bindErr *RateLimitError
@@ -580,7 +617,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				break
 			}
 			acct = next
-			p, slotOK, slotErr = acquireSlot(acct.ProxyID)
+			p, slotOK, slotErr = acquireSlotAvoid(acct.ProxyID, avoid)
 		}
 		skip = busy
 	}
@@ -624,6 +661,14 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				bindAccountProxy(acct.ID, picked.ID)
 			}
 			break
+		}
+		// 出口代理连不上：跟这个号无关，不轮转、不换号、不记 cookie 失败。
+		// 熔断这个出口，交给外层换出口重来。
+		if isProxyError(err) {
+			if pickedOK {
+				recordProxyResult(picked.ID, false, err.Error())
+			}
+			return attrib(err)
 		}
 		// 取不到 SNlM0e 基本等于这个 cookie 已失效（页面把我们当匿名用户了）。
 		// 换号之前先给它一次机会：强制轮转一次再重取。
@@ -937,6 +982,10 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			}
 			// 已经往客户端吐过内容就不能重试，否则会重复（思考链也算吐过）。
 			if tracker.emitted != "" || rtracker.emitted != "" {
+				break
+			}
+			// 出口代理连不上：在同一个出口上重试没用，交给外层换出口。
+			if pickedOK && isProxyError(err) {
 				break
 			}
 			if !retryAfterTimeout(err) {

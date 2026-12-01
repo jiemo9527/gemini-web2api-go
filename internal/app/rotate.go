@@ -74,7 +74,20 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 		}
 		proxyURL = u
 	}
+	iv, names, err := rotateAccountVia(a, proxyURL)
+	// 出口代理连不上不是号的问题：熔断它，借池子里另一个出口再保活一次。
+	if isProxyError(err) && proxyURL != "" {
+		markProxyBrokenByURL(proxyURL, err)
+		if u, e := keepaliveProxyURL(); e == nil && u != "" && u != proxyURL {
+			logf("[rotate] 账号 #%d 绑定的出口连不上，改用另一个出口保活", a.ID)
+			return rotateAccountVia(a, u)
+		}
+	}
+	return iv, names, err
+}
 
+// rotateAccountVia 经指定出口给账号保活一次（proxyURL 为空 = 直连）。
+func rotateAccountVia(a CookieAccount, proxyURL string) (time.Duration, []string, error) {
 	cookie := a.Cookie
 	var names []string
 	var psidtsErr, sidccErr error

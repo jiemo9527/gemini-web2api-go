@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,8 +24,10 @@ type Proxy struct {
 	// SourceID>0 表示这条是「API 提取源」自动拉进来的（见 proxy_source.go），
 	// 过期、失败或被禁用时由提取源删掉并补新的；0 = 手工添加。
 	SourceID int64 `json:"source_id"`
-	// ExpiresAt 是自动代理的到期时刻（unix 秒），0 = 不过期。
+	// ExpiresAt 是自动代理的硬到期时刻（到点删除），0 = 不过期。
 	ExpiresAt int64 `json:"expires_at"`
+	// SoftExpiresAt 软到期：到点后不再分给新请求，等硬到期再删。0 = 不限。
+	SoftExpiresAt int64 `json:"soft_expires_at"`
 }
 
 var (
@@ -46,7 +49,7 @@ var (
 func loadProxies() {
 	rows, err := getDB().Query(`SELECT id, name, url, enabled, weight, fail_count,
         COALESCE(last_used,0), COALESCE(last_error,''), created_at,
-        COALESCE(source_id,0), COALESCE(expires_at,0) FROM proxies ORDER BY id`)
+        COALESCE(source_id,0), COALESCE(expires_at,0), COALESCE(soft_expires_at,0) FROM proxies ORDER BY id`)
 	if err != nil {
 		logf("[proxy] 读取失败，保留上一次的代理池: %v", err)
 		return
@@ -57,7 +60,7 @@ func loadProxies() {
 		var p Proxy
 		var enabled int
 		if err := rows.Scan(&p.ID, &p.Name, &p.URL, &enabled, &p.Weight, &p.FailCount,
-			&p.LastUsed, &p.LastError, &p.CreatedAt, &p.SourceID, &p.ExpiresAt); err != nil {
+			&p.LastUsed, &p.LastError, &p.CreatedAt, &p.SourceID, &p.ExpiresAt, &p.SoftExpiresAt); err != nil {
 			logf("[proxy] 有行读不出来，保留上一次的代理池: %v", err)
 			return
 		}
@@ -90,6 +93,13 @@ func proxyUsable(p Proxy, now int64, cooldownMin int) bool {
 	}
 	// 到期的自动代理在被提取源清掉之前也不能再选：提取商那边多半已经回收了这个出口。
 	if p.ExpiresAt > 0 && now >= p.ExpiresAt {
+		return false
+	}
+	if p.SoftExpiresAt > 0 && now >= p.SoftExpiresAt {
+		return false
+	}
+	// 自动代理失败一次就退役（等巡检删掉），不走手工代理那套「5 次熔断 + 冷却恢复」
+	if p.SourceID > 0 && p.FailCount > 0 {
 		return false
 	}
 	if p.FailCount < proxyFailThreshold {
@@ -249,7 +259,7 @@ func poolHasProxyURL(url string) bool {
 // 跟旧的 pickProxy 区别：会问 trySlotAcquire 看 slot 是否有容量；
 // 调用方拿到的 slot 必须配套调 slotRelease(proxy.ID)。
 func pickProxyWithCapacity() (Proxy, bool) {
-	p, ok, _ := pickProxyPreferring(0)
+	p, ok, _ := pickProxyPreferring(0, nil)
 	return p, ok
 }
 
@@ -261,7 +271,10 @@ func pickProxyWithCapacity() (Proxy, bool) {
 // When no route can be selected, reason is either a true slot limit
 // (concurrent/rpm/rph/mixed), or "unavailable" when all proxy circuits
 // are disabled or cooling down. Do not conflate those cases.
-func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
+//
+// avoid 是本次请求里已经连不上的出口（见 streamGenerateWithFiles 的换出口重试），
+// 手工代理失败一次不会熔断、账号又粘着它，不排除的话重试会一直撞同一个坏出口。
+func pickProxyPreferring(preferID int64, avoid map[int64]bool) (Proxy, bool, string) {
 	proxyMu.RLock()
 	defer proxyMu.RUnlock()
 	if len(proxyCache) == 0 {
@@ -271,6 +284,9 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 	cooldown := rtCfg().ProxyCooldownMin
 	var pool []Proxy
 	for _, p := range proxyCache {
+		if avoid[p.ID] {
+			continue
+		}
 		if proxyUsable(p, now, cooldown) {
 			pool = append(pool, p)
 		}
@@ -288,7 +304,8 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 	}
 	if preferID > 0 {
 		for _, p := range pool {
-			if p.ID == preferID {
+			// 自动代理寿命只有几分钟，粘着旧的没意义，按「最新优先」挑（见下）
+			if p.ID == preferID && p.SourceID == 0 {
 				if ok, reason := trySlotAcquire(p.ID); ok {
 					return p, true, ""
 				} else {
@@ -297,6 +314,25 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 				break // 绑的那个满了，往下走正常轮询
 			}
 		}
+	}
+	// 有自动代理时优先最新提取的：提取型出口寿命短，越新越可能还活着。
+	// 手工代理排在它们后面，作为兜底。
+	if hasAutoProxy(pool) {
+		sort.SliceStable(pool, func(i, j int) bool {
+			ai, aj := pool[i].SourceID > 0, pool[j].SourceID > 0
+			if ai != aj {
+				return ai
+			}
+			return pool[i].CreatedAt > pool[j].CreatedAt
+		})
+		for _, p := range pool {
+			if ok, reason := trySlotAcquire(p.ID); ok {
+				return p, true, ""
+			} else {
+				addReason(reason)
+			}
+		}
+		return Proxy{}, false, blockedReason
 	}
 	// 从轮询起点开始,找第一个 slot 没满的
 	start := atomic.AddUint64(&proxyCursor, 1) - 1
@@ -309,6 +345,15 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 		}
 	}
 	return Proxy{}, false, blockedReason
+}
+
+func hasAutoProxy(pool []Proxy) bool {
+	for _, p := range pool {
+		if p.SourceID > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // recordProxyResult 回写一次请求的结果，并同步更新内存里那一条。
@@ -324,30 +369,49 @@ func recordProxyResult(id int64, success bool, errStr string) {
 		return
 	}
 	now := time.Now().Unix()
+	fromSource := false
+	proxyMu.RLock()
+	for _, p := range proxyCache {
+		if p.ID == id {
+			fromSource = p.SourceID > 0
+			break
+		}
+	}
+	proxyMu.RUnlock()
+	// 自动代理失败一次就判死：立刻退出轮换、由提取源删掉（提取不按个数收费，丢了再提）。
+	// 手工代理仍按次数累计，偶发断线不至于熔断。
+	dead := !success && fromSource
 	if success {
 		_, _ = getDB().Exec(`UPDATE proxies SET fail_count=0, last_used=?, last_error='' WHERE id=?`, now, id)
+	} else if dead {
+		_, _ = getDB().Exec(`UPDATE proxies SET fail_count=?, last_used=?, last_error=? WHERE id=?`,
+			proxyFailThreshold, now, errStr, id)
 	} else {
 		_, _ = getDB().Exec(`UPDATE proxies SET fail_count=fail_count+1, last_used=?, last_error=? WHERE id=?`,
 			now, errStr, id)
 	}
-	fromSource := false
 	proxyMu.Lock()
 	for i := range proxyCache {
 		if proxyCache[i].ID != id {
 			continue
 		}
-		fromSource = proxyCache[i].SourceID > 0
 		proxyCache[i].LastUsed = now
 		if success {
 			proxyCache[i].FailCount = 0
 			proxyCache[i].LastError = ""
 		} else {
 			proxyCache[i].FailCount++
+			if dead && proxyCache[i].FailCount < proxyFailThreshold {
+				proxyCache[i].FailCount = proxyFailThreshold
+			}
 			proxyCache[i].LastError = errStr
 		}
 		break
 	}
 	proxyMu.Unlock()
+	if dead {
+		logf("[proxy] 自动代理 #%d 失败，退出轮换待删除: %s", id, truncate(errStr, 160))
+	}
 	// 自动代理失败后马上让提取源看一眼：够了失败次数就换掉，不用等下一轮定时。
 	if fromSource && !success {
 		kickProxySources()

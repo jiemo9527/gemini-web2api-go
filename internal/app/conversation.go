@@ -235,6 +235,13 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 	if err == nil {
 		return tok, nil
 	}
+	// 出口代理连不上：不是号的问题，不轮转、不记 cookie 失败、不换号；
+	// 熔断出口后原样报错，客户端重试时会挑到别的出口。
+	if isProxyError(err) {
+		markProxyBrokenByURL(proxyURL, err)
+		logf("[conv] 账号 #%d 的出口连不上：%v", conv.accountID, err)
+		return "", err
+	}
 	if acct := accountByID(conv.accountID); acct != nil {
 		if _, _, rerr := rotateAccount(*acct); rerr == nil {
 			if fresh := accountByID(conv.accountID); fresh != nil {

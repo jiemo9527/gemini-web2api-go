@@ -2,22 +2,30 @@ package app
 
 // API 提取源：把「请求一个 URL、返回一批 ip:port」这类代理商接口接进代理池。
 //
-// 工作方式：
-//   - 每个提取源维护 pool_size 条自动代理（proxies.source_id = 源 id）。
-//   - 后台每 30 秒巡检一次：到期（expires_at）、连续失败 >= max_fails、或被手动禁用
-//     的自动代理直接删掉，然后不够数就调提取 API 补齐。
-//   - 自动代理失败时 recordProxyResult 会 kick 一下巡检，不等下一轮。
-//   - 新拿到的出口可选先验活（经它请求一次 gemini.google.com/app），不通的直接丢弃，
-//     不让坏出口进池子吃掉真实请求的重试预算。
+// 提取型代理（如 udeal）的出口寿命很短而且没法预测：同一批里有的拿到就能用、有的
+// 一直不通，能用的几分钟后就回 611「白名单不存在」。所以不按「维持 N 个、到期再换」
+// 管理，而是当成消耗品滚动供给：
 //
-// 自动代理和手工代理在请求路径上完全一样（同一套限流 slot、熔断、账号粘性），
-// 区别只在于生命周期由提取源管理。
+//   - 滚动提取：每 fetch_interval 秒提取一批（batch_size 个，自动改写提取链接里的
+//     num 参数），池子里可用的没到上限才提。各批入池时间错开，到期时间也就错开，
+//     不会整池同时失效。池子快空时（可用 < 2）不等间隔，10 秒内就补。
+//   - 入池验活：经新出口请求一次 gemini.google.com/app，一次不过直接丢，不重试。
+//   - 两段到期：过了 soft_ttl 不再分给新请求（正在用它的请求不受影响），过了
+//     hard_ttl 删除。
+//   - 后台探测：每 probe_interval 秒对每个可用的自动代理发一次 CONNECT 握手
+//     （不请求页面），被拒或超时就删，不用等真实请求撞上去。
+//   - 请求失败：自动代理只要记一次失败（recordProxyResult）就删，请求本身换出口重试。
+//   - 挑出口时优先最新提取的。
+//
+// 自动代理和手工代理在请求路径上用同一套限流 slot；区别只在于生命周期由提取源管理。
 //
 // 安全约束：只要配了启用中的提取源，就视为「配了代理池」—— 池子暂时被清空（全部到期、
 // 提取 API 出错）时请求返回 proxy_unavailable，而不是悄悄退回直连暴露本机 IP。
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,30 +41,38 @@ import (
 )
 
 type ProxySource struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	APIURL     string `json:"api_url"`
-	Enabled    bool   `json:"enabled"`
-	Scheme     string `json:"scheme"`    // 提取结果没带协议时用：http / https / socks5 / socks5h
-	PoolSize   int    `json:"pool_size"` // 维持多少条自动代理
-	TTLSec     int    `json:"ttl_sec"`   // 每条自动代理的有效期，0 = 不过期
-	MaxFails   int    `json:"max_fails"` // 连续失败几次就换掉
-	Verify     bool   `json:"verify"`    // 入池前先验活
-	LastFetch  int64  `json:"last_fetch"`
-	LastError  string `json:"last_error"`
-	FetchCount int64  `json:"fetch_count"`
-	CreatedAt  int64  `json:"created_at"`
-	Active     int    `json:"active"` // 当前池子里属于它的、可用的自动代理数（只读）
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	APIURL        string `json:"api_url"`
+	Enabled       bool   `json:"enabled"`
+	Scheme        string `json:"scheme"`             // 提取结果没带协议时用：http / https / socks5 / socks5h
+	BatchSize     int    `json:"batch_size"`         // 每次提取几个（改写链接里的 num）
+	FetchInterval int    `json:"fetch_interval_sec"` // 两次提取的间隔
+	MaxPool       int    `json:"max_pool"`           // 可用自动代理到这个数就不再提
+	SoftTTL       int    `json:"soft_ttl_sec"`       // 入池多久后不再分给新请求，0 = 不限
+	HardTTL       int    `json:"hard_ttl_sec"`       // 入池多久后删除，0 = 不限
+	ProbeInterval int    `json:"probe_interval_sec"` // 后台 CONNECT 探测间隔，0 = 不探测
+	Verify        bool   `json:"verify"`             // 入池前验活
+	LastFetch     int64  `json:"last_fetch"`
+	LastError     string `json:"last_error"`
+	FetchCount    int64  `json:"fetch_count"`
+	CreatedAt     int64  `json:"created_at"`
+	Active        int    `json:"active"`  // 可用（没软到期、没熔断）的自动代理数（只读）
+	Retired       int    `json:"retired"` // 已软到期、等硬到期删除的（只读）
 }
 
 const (
-	proxySourceTick         = 30 * time.Second
+	proxySourceTick         = 5 * time.Second
 	proxySourceFetchTimeout = 20 * time.Second
-	proxyVerifyTimeout      = 15 * time.Second
+	proxyVerifyTimeout      = 10 * time.Second
+	proxyProbeTimeout       = 8 * time.Second
 	proxyVerifyURL          = "https://gemini.google.com/app"
-	// 一轮补货最多调几次提取 API，防止接口一直返回重复 / 坏出口时无限循环扣量。
-	proxySourceMaxCallsPerRound = 6
-	proxySourceMaxPool          = 50
+	proxyProbeTarget        = "gemini.google.com:443"
+	proxySourceMaxPool      = 50
+	// 池子快空时不等 fetch_interval，但两次提取至少隔这么久，免得提取 API 一直返回坏 IP 时被打爆
+	proxySourceUrgentGap = 10 * time.Second
+	// 池子空了时一轮最多调几次提取 API
+	proxySourceUrgentCalls = 3
 )
 
 var (
@@ -66,13 +82,30 @@ var (
 	proxySourceBackoffMu sync.Mutex
 	proxySourceBackoff   = map[int64]time.Time{}
 	proxySourceErrStreak = map[int64]int{}
+	// 调度状态（内存里，重启后从头来）
+	proxySourceSchedMu   sync.Mutex
+	proxySourceNextFetch = map[int64]time.Time{}
+	proxySourceNextProbe = map[int64]time.Time{}
 )
+
+// schedDue 到没到 m[id] 记的时刻；到了就把下次时刻推到 now+every 并返回 true。
+func schedDue(m map[int64]time.Time, id int64, now time.Time, every time.Duration) bool {
+	proxySourceSchedMu.Lock()
+	defer proxySourceSchedMu.Unlock()
+	if now.Before(m[id]) {
+		return false
+	}
+	m[id] = now.Add(every)
+	return true
+}
 
 // ─── 存取 ─────────────────────────────────────────────────────────────────
 
+const proxySourceCols = `id, name, api_url, enabled, scheme, batch_size, fetch_interval_sec, pool_size,
+        soft_ttl_sec, ttl_sec, probe_interval_sec, verify, last_fetch, last_error, fetch_count, created_at`
+
 func listProxySources() []ProxySource {
-	rows, err := getDB().Query(`SELECT id, name, api_url, enabled, scheme, pool_size, ttl_sec,
-        max_fails, verify, last_fetch, last_error, fetch_count, created_at FROM proxy_sources ORDER BY id`)
+	rows, err := getDB().Query(`SELECT ` + proxySourceCols + ` FROM proxy_sources ORDER BY id`)
 	if err != nil {
 		return nil
 	}
@@ -81,8 +114,9 @@ func listProxySources() []ProxySource {
 	for rows.Next() {
 		var s ProxySource
 		var enabled, verify int
-		if err := rows.Scan(&s.ID, &s.Name, &s.APIURL, &enabled, &s.Scheme, &s.PoolSize, &s.TTLSec,
-			&s.MaxFails, &verify, &s.LastFetch, &s.LastError, &s.FetchCount, &s.CreatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.Name, &s.APIURL, &enabled, &s.Scheme, &s.BatchSize, &s.FetchInterval,
+			&s.MaxPool, &s.SoftTTL, &s.HardTTL, &s.ProbeInterval, &verify, &s.LastFetch, &s.LastError,
+			&s.FetchCount, &s.CreatedAt); err != nil {
 			continue
 		}
 		s.Enabled, s.Verify = enabled == 1, verify == 1
@@ -93,8 +127,13 @@ func listProxySources() []ProxySource {
 	proxyMu.RLock()
 	for i := range out {
 		for _, p := range proxyCache {
-			if p.SourceID == out[i].ID && proxyUsable(p, now, cd) {
+			if p.SourceID != out[i].ID {
+				continue
+			}
+			if proxyUsable(p, now, cd) {
 				out[i].Active++
+			} else if p.SoftExpiresAt > 0 && now >= p.SoftExpiresAt {
+				out[i].Retired++
 			}
 		}
 	}
@@ -144,20 +183,35 @@ func normalizeProxySource(s *ProxySource) error {
 	default:
 		return errors.New("协议只能是 http / https / socks5 / socks5h")
 	}
-	if s.PoolSize <= 0 {
-		s.PoolSize = 3
+	if s.BatchSize <= 0 {
+		s.BatchSize = 2
 	}
-	if s.PoolSize > proxySourceMaxPool {
-		return fmt.Errorf("维持数量最多 %d", proxySourceMaxPool)
+	if s.BatchSize > 20 {
+		return errors.New("每批个数超出范围 [1, 20]")
 	}
-	if s.TTLSec < 0 || s.TTLSec > 7*86400 {
-		return errors.New("有效期超出范围 [0, 604800] 秒")
+	if s.FetchInterval <= 0 {
+		s.FetchInterval = 60
 	}
-	if s.MaxFails <= 0 {
-		s.MaxFails = 2
+	if s.FetchInterval < 10 || s.FetchInterval > 3600 {
+		return errors.New("提取间隔超出范围 [10, 3600] 秒")
 	}
-	if s.MaxFails > 20 {
-		return errors.New("失败替换阈值超出范围 [1, 20]")
+	if s.MaxPool <= 0 {
+		s.MaxPool = 8
+	}
+	if s.MaxPool > proxySourceMaxPool {
+		return fmt.Errorf("池子上限最多 %d", proxySourceMaxPool)
+	}
+	if s.SoftTTL < 0 || s.HardTTL < 0 || s.SoftTTL > 7*86400 || s.HardTTL > 7*86400 {
+		return errors.New("到期时间超出范围 [0, 604800] 秒")
+	}
+	if s.HardTTL > 0 && s.SoftTTL > s.HardTTL {
+		return errors.New("软到期不能晚于硬到期")
+	}
+	if s.HardTTL > 0 && s.SoftTTL == 0 {
+		s.SoftTTL = s.HardTTL
+	}
+	if s.ProbeInterval < 0 || (s.ProbeInterval > 0 && s.ProbeInterval < 10) || s.ProbeInterval > 3600 {
+		return errors.New("探测间隔超出范围：0（不探测）或 [10, 3600] 秒")
 	}
 	return nil
 }
@@ -166,9 +220,11 @@ func proxySourceCreate(s ProxySource) (int64, error) {
 	if err := normalizeProxySource(&s); err != nil {
 		return 0, err
 	}
-	id, err := insertID(`INSERT INTO proxy_sources(name, api_url, enabled, scheme, pool_size, ttl_sec,
-        max_fails, verify, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-		s.Name, s.APIURL, 1, s.Scheme, s.PoolSize, s.TTLSec, s.MaxFails, b2i(s.Verify), time.Now().Unix())
+	id, err := insertID(`INSERT INTO proxy_sources(name, api_url, enabled, scheme, batch_size, fetch_interval_sec,
+        pool_size, soft_ttl_sec, ttl_sec, probe_interval_sec, max_fails, verify, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		s.Name, s.APIURL, 1, s.Scheme, s.BatchSize, s.FetchInterval, s.MaxPool, s.SoftTTL, s.HardTTL,
+		s.ProbeInterval, 1, b2i(s.Verify), time.Now().Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -180,11 +236,13 @@ func proxySourceUpdate(id int64, s ProxySource) error {
 	if err := normalizeProxySource(&s); err != nil {
 		return err
 	}
-	_, err := getDB().Exec(`UPDATE proxy_sources SET name=?, api_url=?, scheme=?, pool_size=?, ttl_sec=?,
-        max_fails=?, verify=? WHERE id=?`,
-		s.Name, s.APIURL, s.Scheme, s.PoolSize, s.TTLSec, s.MaxFails, b2i(s.Verify), id)
+	_, err := getDB().Exec(`UPDATE proxy_sources SET name=?, api_url=?, scheme=?, batch_size=?, fetch_interval_sec=?,
+        pool_size=?, soft_ttl_sec=?, ttl_sec=?, probe_interval_sec=?, verify=? WHERE id=?`,
+		s.Name, s.APIURL, s.Scheme, s.BatchSize, s.FetchInterval, s.MaxPool, s.SoftTTL, s.HardTTL,
+		s.ProbeInterval, b2i(s.Verify), id)
 	if err == nil {
 		clearProxySourceBackoff(id)
+		resetProxySourceSchedule(id)
 		kickProxySources()
 	}
 	return err
@@ -194,6 +252,7 @@ func proxySourceSetEnabled(id int64, on bool) error {
 	_, err := getDB().Exec(`UPDATE proxy_sources SET enabled=? WHERE id=?`, b2i(on), id)
 	if err == nil {
 		clearProxySourceBackoff(id)
+		resetProxySourceSchedule(id)
 		kickProxySources()
 	}
 	return err
@@ -205,12 +264,20 @@ func proxySourceDelete(id int64) error {
 		return err
 	}
 	clearProxySourceBackoff(id)
+	resetProxySourceSchedule(id)
 	for _, p := range listProxies() {
 		if p.SourceID == id {
 			_ = proxyDelete(p.ID)
 		}
 	}
 	return nil
+}
+
+func resetProxySourceSchedule(id int64) {
+	proxySourceSchedMu.Lock()
+	defer proxySourceSchedMu.Unlock()
+	delete(proxySourceNextFetch, id)
+	delete(proxySourceNextProbe, id)
 }
 
 func b2i(b bool) int {
@@ -232,7 +299,6 @@ func kickProxySources() {
 
 func startProxySourceLoop() {
 	go func() {
-		// 启动先跑一轮：重启期间可能已经到期了一批
 		maintainProxySources()
 		t := time.NewTicker(proxySourceTick)
 		defer t.Stop()
@@ -241,14 +307,14 @@ func startProxySourceLoop() {
 			case <-t.C:
 			case <-proxySourceKick:
 				// 失败触发的 kick 往往成串到来，稍等一下合并
-				time.Sleep(2 * time.Second)
+				time.Sleep(time.Second)
 			}
 			maintainProxySources()
 		}
 	}()
 }
 
-// maintainProxySources 一轮巡检：先清理，再补货。
+// maintainProxySources 一轮巡检：清理 → 到点就探测 → 到点或快空了就提取。
 func maintainProxySources() {
 	proxySourceMu.Lock()
 	defer proxySourceMu.Unlock()
@@ -258,20 +324,53 @@ func maintainProxySources() {
 		byID[s.ID] = s
 	}
 	reapAutoProxies(byID)
+	now := time.Now()
 	for _, s := range sources {
 		if !s.Enabled {
 			continue
 		}
-		if wait := proxySourceBackoffLeft(s.ID); wait > 0 {
+		if s.ProbeInterval > 0 && schedDue(proxySourceNextProbe, s.ID, now, time.Duration(s.ProbeInterval)*time.Second) {
+			probeSourceProxies(s)
+		}
+		if proxySourceBackoffLeft(s.ID) > 0 {
 			continue
 		}
-		if _, err := refillProxySource(s); err != nil {
-			logf("[proxy] 提取源 #%d %s 补货失败: %v", s.ID, s.Name, err)
+		usable := countUsableAutoProxies(s.ID)
+		if usable >= s.MaxPool {
+			continue
+		}
+		urgent := usable < 2 && now.Sub(time.Unix(s.LastFetch, 0)) >= proxySourceUrgentGap
+		every := time.Duration(s.FetchInterval) * time.Second
+		if !schedDue(proxySourceNextFetch, s.ID, now, every) {
+			if !urgent {
+				continue
+			}
+			// 快空了：提前提取，并从现在起重新计间隔
+			proxySourceSchedMu.Lock()
+			proxySourceNextFetch[s.ID] = now.Add(every)
+			proxySourceSchedMu.Unlock()
+		}
+		if _, err := fetchProxyBatch(s); err != nil {
+			logf("[proxy] 提取源 #%d %s 提取失败: %v", s.ID, s.Name, err)
 		}
 	}
 }
 
-// reapAutoProxies 删掉该换的自动代理：所属源已删除/禁用、到期、连续失败够数、被手动禁用。
+func countUsableAutoProxies(sourceID int64) int {
+	now := time.Now().Unix()
+	cd := rtCfg().ProxyCooldownMin
+	n := 0
+	proxyMu.RLock()
+	for _, p := range proxyCache {
+		if p.SourceID == sourceID && proxyUsable(p, now, cd) {
+			n++
+		}
+	}
+	proxyMu.RUnlock()
+	return n
+}
+
+// reapAutoProxies 删掉该删的自动代理：所属源已删除/禁用、硬到期、失败过、被手动禁用。
 func reapAutoProxies(sources map[int64]ProxySource) {
 	now := time.Now().Unix()
 	for _, p := range listProxies() {
@@ -287,8 +386,8 @@ func reapAutoProxies(sources map[int64]ProxySource) {
 			reason = "所属提取源已禁用"
 		case p.ExpiresAt > 0 && now >= p.ExpiresAt:
 			reason = "到期"
-		case p.FailCount >= s.MaxFails:
-			reason = fmt.Sprintf("连续失败 %d 次（%s）", p.FailCount, truncate(p.LastError, 80))
+		case p.FailCount > 0:
+			reason = "失败：" + truncate(p.LastError, 100)
 		case !p.Enabled:
 			reason = "被手动禁用"
 		}
@@ -303,7 +402,7 @@ func reapAutoProxies(sources map[int64]ProxySource) {
 	}
 }
 
-// RefillResult 一次补货的结果，手动「立即提取」时回给面板。
+// RefillResult 一次提取的结果，手动「立即提取」时回给面板。
 type RefillResult struct {
 	Need     int      `json:"need"`
 	Added    int      `json:"added"`
@@ -311,34 +410,35 @@ type RefillResult struct {
 	Rejected []string `json:"rejected,omitempty"` // 验活没过 / 重复的出口及原因
 }
 
-// refillProxySource 把这个源的自动代理补到 pool_size。调用方持有 proxySourceMu。
-func refillProxySource(s ProxySource) (RefillResult, error) {
+// fetchProxyBatch 提取一批放进池子（不超过上限）。调用方持有 proxySourceMu。
+// 池子空着时最多连调 proxySourceUrgentCalls 次，直到至少进来一个。
+func fetchProxyBatch(s ProxySource) (RefillResult, error) {
 	res := RefillResult{}
-	now := time.Now().Unix()
-	cd := rtCfg().ProxyCooldownMin
-	have := 0
-	existing := map[string]bool{}
-	for _, p := range listProxies() {
-		existing[p.URL] = true
-		if p.SourceID == s.ID && proxyUsable(p, now, cd) {
-			have++
-		}
-	}
-	res.Need = s.PoolSize - have
+	usable := countUsableAutoProxies(s.ID)
+	res.Need = s.MaxPool - usable
 	if res.Need <= 0 {
 		return res, nil
 	}
+	maxCalls := 1
+	if usable == 0 {
+		maxCalls = proxySourceUrgentCalls
+	}
+	existing := map[string]bool{}
+	for _, p := range listProxies() {
+		existing[p.URL] = true
+	}
+	apiURL := withBatchSize(s.APIURL, s.BatchSize)
 	var lastErr error
-	for res.Calls < proxySourceMaxCallsPerRound && res.Added < res.Need {
+	for res.Calls < maxCalls && res.Added == 0 {
 		res.Calls++
-		cands, err := fetchProxyList(s.APIURL, s.Scheme)
+		cands, err := fetchProxyList(apiURL, s.Scheme)
 		_, _ = getDB().Exec(`UPDATE proxy_sources SET last_fetch=?, fetch_count=fetch_count+1, last_error=? WHERE id=?`,
 			time.Now().Unix(), srcErrText(err), s.ID)
 		if err != nil {
 			lastErr = err
 			break
 		}
-		fresh := cands[:0]
+		var fresh []string
 		for _, u := range cands {
 			if existing[u] {
 				res.Rejected = append(res.Rejected, maskProxyURL(u)+"：池子里已有")
@@ -347,10 +447,7 @@ func refillProxySource(s ProxySource) (RefillResult, error) {
 			existing[u] = true
 			fresh = append(fresh, u)
 		}
-		if len(fresh) == 0 {
-			continue
-		}
-		if s.Verify {
+		if s.Verify && len(fresh) > 0 {
 			fresh = verifyProxies(fresh, &res)
 		}
 		for _, u := range fresh {
@@ -364,18 +461,34 @@ func refillProxySource(s ProxySource) (RefillResult, error) {
 			res.Added++
 		}
 	}
-	if lastErr != nil {
+	if lastErr != nil && res.Added == 0 {
 		noteProxySourceFailure(s.ID)
 		return res, lastErr
 	}
 	clearProxySourceBackoff(s.ID)
-	if res.Added > 0 {
-		logf("[proxy] 提取源 #%d %s 补入 %d 个出口（缺 %d，调用 API %d 次）", s.ID, s.Name, res.Added, res.Need, res.Calls)
+	if res.Added > 0 || len(res.Rejected) > 0 {
+		logf("[proxy] 提取源 #%d %s 提取 %d 次：入池 %d，丢弃 %d（可用 %d/%d）", s.ID, s.Name, res.Calls,
+			res.Added, len(res.Rejected), usable+res.Added, s.MaxPool)
 	}
-	if res.Added < res.Need {
-		return res, fmt.Errorf("只补到 %d/%d 个可用出口", res.Added, res.Need)
+	if res.Added == 0 {
+		return res, errors.New("这批提取的出口都没通过验活")
 	}
 	return res, nil
+}
+
+// withBatchSize 把提取链接里的 num 参数改成 n（没有就不动：有的代理商不叫 num）。
+func withBatchSize(apiURL string, n int) string {
+	u, err := url.Parse(apiURL)
+	if err != nil || n <= 0 {
+		return apiURL
+	}
+	q := u.Query()
+	if _, ok := q["num"]; !ok {
+		return apiURL
+	}
+	q.Set("num", strconv.Itoa(n))
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func autoProxyCreate(s ProxySource, u string) (int64, error) {
@@ -383,13 +496,16 @@ func autoProxyCreate(s ProxySource, u string) (int64, error) {
 		return 0, err
 	}
 	now := time.Now().Unix()
-	exp := int64(0)
-	if s.TTLSec > 0 {
-		exp = now + int64(s.TTLSec)
+	var soft, hard int64
+	if s.SoftTTL > 0 {
+		soft = now + int64(s.SoftTTL)
+	}
+	if s.HardTTL > 0 {
+		hard = now + int64(s.HardTTL)
 	}
 	name := s.Name + " · " + proxyHostPort(u)
-	id, err := insertID(`INSERT INTO proxies(name, url, enabled, weight, created_at, source_id, expires_at)
-        VALUES (?,?,?,?,?,?,?)`, name, u, 1, 1, now, s.ID, exp)
+	id, err := insertID(`INSERT INTO proxies(name, url, enabled, weight, created_at, source_id, expires_at, soft_expires_at)
+        VALUES (?,?,?,?,?,?,?,?)`, name, u, 1, 1, now, s.ID, hard, soft)
 	if err != nil {
 		return 0, err
 	}
@@ -402,6 +518,93 @@ func srcErrText(err error) string {
 		return ""
 	}
 	return truncate(err.Error(), 300)
+}
+
+// ─── 探测 ─────────────────────────────────────────────────────────────────
+
+// probeSourceProxies 并发探测这个源还在服役的自动代理，不通的删掉。
+func probeSourceProxies(s ProxySource) {
+	now := time.Now().Unix()
+	cd := rtCfg().ProxyCooldownMin
+	var list []Proxy
+	for _, p := range listProxies() {
+		if p.SourceID == s.ID && proxyUsable(p, now, cd) {
+			list = append(list, p)
+		}
+	}
+	if len(list) == 0 {
+		return
+	}
+	type r struct {
+		p   Proxy
+		err error
+	}
+	ch := make(chan r, len(list))
+	for _, p := range list {
+		go func(p Proxy) { ch <- r{p, probeProxyFn(p.URL)} }(p)
+	}
+	for range list {
+		x := <-ch
+		if x.err == nil {
+			continue
+		}
+		if err := proxyDelete(x.p.ID); err == nil {
+			logf("[proxy] 自动代理 #%d %s 探测不通，已移除：%v", x.p.ID, maskProxyURL(x.p.URL), x.err)
+		}
+	}
+}
+
+// probeProxyFn 测试里替换掉。
+var probeProxyFn = probeProxyReal
+
+// probeProxyReal 只做 CONNECT 握手（http 代理）或建一次隧道（其他协议），不请求页面。
+func probeProxyReal(proxyURL string) error {
+	pu, err := url.Parse(proxyURL)
+	if err != nil {
+		return err
+	}
+	if pu.Scheme != "http" {
+		// socks / https 代理：建隧道 + TLS 握手，同样不发 HTTP 请求
+		tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		ctx, cancel := context.WithTimeout(context.Background(), proxyProbeTimeout)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+strings.TrimSuffix(proxyProbeTarget, ":443")+"/", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			return fmt.Errorf("探测失败: %s", shortNetErr(err))
+		}
+		resp.Body.Close()
+		return nil
+	}
+	c, err := net.DialTimeout("tcp", pu.Host, proxyProbeTimeout)
+	if err != nil {
+		return fmt.Errorf("连不上代理: %s", shortNetErr(err))
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(proxyProbeTimeout))
+	req := "CONNECT " + proxyProbeTarget + " HTTP/1.1\r\nHost: " + proxyProbeTarget + "\r\n"
+	if pu.User != nil {
+		pass, _ := pu.User.Password()
+		req += "Proxy-Authorization: Basic " + basicAuth(pu.User.Username(), pass) + "\r\n"
+	}
+	req += "\r\n"
+	if _, err := io.WriteString(c, req); err != nil {
+		return fmt.Errorf("探测失败: %s", shortNetErr(err))
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		return fmt.Errorf("探测失败: %s", shortNetErr(err))
+	}
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		return fmt.Errorf("代理拒绝 CONNECT：HTTP %s %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+func basicAuth(user, pass string) string {
+	return base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
 }
 
 // ─── 退避 ─────────────────────────────────────────────────────────────────
@@ -639,7 +842,7 @@ func maskProxyURL(raw string) string {
 // ─── 验活 ─────────────────────────────────────────────────────────────────
 
 // verifyProxies 并发经每个出口请求一次 gemini.google.com/app，只留下 200 的。
-// 被 Google 拦的出口（302 → /sorry/）、连不上的、超时的都在这一步丢掉。
+// 一次不过直接丢，不重试：提取不按个数收费，宁可多提几个也不等一个慢热的出口。
 func verifyProxies(list []string, res *RefillResult) []string {
 	type r struct {
 		u   string
@@ -677,7 +880,14 @@ func verifyProxyReal(proxyURL string) error {
 	if err != nil {
 		return err
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true, ForceAttemptHTTP2: false}
+	tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true, ForceAttemptHTTP2: false,
+		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
+			if res.StatusCode != 200 {
+				b, _ := io.ReadAll(io.LimitReader(res.Body, 200))
+				return fmt.Errorf("代理拒绝 CONNECT：HTTP %s %s", res.Status, strings.TrimSpace(string(b)))
+			}
+			return nil
+		}}
 	defer tr.CloseIdleConnections()
 	c := &http.Client{
 		Timeout:   proxyVerifyTimeout,

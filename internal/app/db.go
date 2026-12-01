@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS proxies (
     last_error   TEXT,
     created_at   INTEGER NOT NULL,
     source_id    INTEGER NOT NULL DEFAULT 0,
-    expires_at   INTEGER NOT NULL DEFAULT 0
+    expires_at   INTEGER NOT NULL DEFAULT 0,
+    soft_expires_at INTEGER NOT NULL DEFAULT 0
 );
 
 -- API 提取源：定时请求一个返回 ip:port 列表的 URL，把结果当自动代理放进 proxies。
@@ -40,8 +41,12 @@ CREATE TABLE IF NOT EXISTS proxy_sources (
     api_url      TEXT NOT NULL,
     enabled      INTEGER NOT NULL DEFAULT 1,
     scheme       TEXT NOT NULL DEFAULT 'http',
-    pool_size    INTEGER NOT NULL DEFAULT 3,
-    ttl_sec      INTEGER NOT NULL DEFAULT 1800,
+    pool_size    INTEGER NOT NULL DEFAULT 8,     -- 池子上限（可用自动代理到这个数就不再提）
+    ttl_sec      INTEGER NOT NULL DEFAULT 360,   -- 硬到期
+    soft_ttl_sec INTEGER NOT NULL DEFAULT 240,
+    batch_size   INTEGER NOT NULL DEFAULT 2,
+    fetch_interval_sec INTEGER NOT NULL DEFAULT 60,
+    probe_interval_sec INTEGER NOT NULL DEFAULT 30,
     max_fails    INTEGER NOT NULL DEFAULT 2,
     verify       INTEGER NOT NULL DEFAULT 1,
     last_fetch   INTEGER NOT NULL DEFAULT 0,
@@ -196,6 +201,12 @@ func getDB() *dbx {
 		// 代理池的自动代理两列（API 提取源），老库补上；三种库语法通用，已有时报错忽略。
 		_, _ = conn.Exec(`ALTER TABLE proxies ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0`)
 		_, _ = conn.Exec(`ALTER TABLE proxies ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`)
+		_, _ = conn.Exec(`ALTER TABLE proxies ADD COLUMN soft_expires_at INTEGER NOT NULL DEFAULT 0`)
+		// 提取源改成滚动提取（jm.2）：jm.1 的库补这几列
+		_, _ = conn.Exec(`ALTER TABLE proxy_sources ADD COLUMN soft_ttl_sec INTEGER NOT NULL DEFAULT 240`)
+		_, _ = conn.Exec(`ALTER TABLE proxy_sources ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 2`)
+		_, _ = conn.Exec(`ALTER TABLE proxy_sources ADD COLUMN fetch_interval_sec INTEGER NOT NULL DEFAULT 60`)
+		_, _ = conn.Exec(`ALTER TABLE proxy_sources ADD COLUMN probe_interval_sec INTEGER NOT NULL DEFAULT 30`)
 		db = conn
 		dbw = &dbx{conn}
 		logf("[db] opened dialect=%d driver=%s", curDialect, driver)

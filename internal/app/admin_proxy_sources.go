@@ -38,7 +38,7 @@ func handleAdminProxySources(w http.ResponseWriter, r *http.Request) {
 //	PATCH            改配置
 //	DELETE           删除（连同它的自动代理）
 //	POST toggle      启用/禁用
-//	POST refresh     立即提取补齐（同步返回结果）
+//	POST refresh     立即提取一批（同步返回结果）
 //	POST rotate      清空它的自动代理并重新提取（手动「换一批 IP」）
 //	POST test        只调一次提取 API 并解析，不入池（检查格式/余额/白名单）
 func handleAdminProxySourceItem(w http.ResponseWriter, r *http.Request) {
@@ -104,7 +104,7 @@ func handleAdminProxySourceItem(w http.ResponseWriter, r *http.Request) {
 				logf("[proxy] 提取源 #%d %s 手动换一批：移除 %d 个出口", id, src.Name, removed)
 			}
 			clearProxySourceBackoff(id)
-			res, err := refillProxySource(*src)
+			res, err := fetchProxyBatch(*src)
 			proxySourceMu.Unlock()
 			out := map[string]interface{}{"result": res, "removed": removed}
 			if err != nil {
@@ -112,7 +112,7 @@ func handleAdminProxySourceItem(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, 200, out)
 		case "test":
-			list, err := fetchProxyList(src.APIURL, src.Scheme)
+			list, err := fetchProxyList(withBatchSize(src.APIURL, src.BatchSize), src.Scheme)
 			if err != nil {
 				writeJSON(w, 200, map[string]interface{}{"ok": false, "error": err.Error()})
 				return
@@ -132,13 +132,16 @@ func handleAdminProxySourceItem(w http.ResponseWriter, r *http.Request) {
 
 func readProxySourceBody(w http.ResponseWriter, r *http.Request) (ProxySource, bool) {
 	var body struct {
-		Name     string `json:"name"`
-		APIURL   string `json:"api_url"`
-		Scheme   string `json:"scheme"`
-		PoolSize int    `json:"pool_size"`
-		TTLSec   *int   `json:"ttl_sec"`
-		MaxFails int    `json:"max_fails"`
-		Verify   *bool  `json:"verify"`
+		Name          string `json:"name"`
+		APIURL        string `json:"api_url"`
+		Scheme        string `json:"scheme"`
+		BatchSize     int    `json:"batch_size"`
+		FetchInterval int    `json:"fetch_interval_sec"`
+		MaxPool       int    `json:"max_pool"`
+		SoftTTL       *int   `json:"soft_ttl_sec"`
+		HardTTL       *int   `json:"hard_ttl_sec"`
+		ProbeInterval *int   `json:"probe_interval_sec"`
+		Verify        *bool  `json:"verify"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 	if err := json.Unmarshal(raw, &body); err != nil {
@@ -147,10 +150,17 @@ func readProxySourceBody(w http.ResponseWriter, r *http.Request) (ProxySource, b
 	}
 	s := ProxySource{
 		Name: body.Name, APIURL: body.APIURL, Scheme: body.Scheme,
-		PoolSize: body.PoolSize, MaxFails: body.MaxFails, TTLSec: 1800, Verify: true,
+		BatchSize: body.BatchSize, FetchInterval: body.FetchInterval, MaxPool: body.MaxPool,
+		SoftTTL: 240, HardTTL: 360, ProbeInterval: 30, Verify: true,
 	}
-	if body.TTLSec != nil {
-		s.TTLSec = *body.TTLSec
+	if body.SoftTTL != nil {
+		s.SoftTTL = *body.SoftTTL
+	}
+	if body.HardTTL != nil {
+		s.HardTTL = *body.HardTTL
+	}
+	if body.ProbeInterval != nil {
+		s.ProbeInterval = *body.ProbeInterval
 	}
 	if body.Verify != nil {
 		s.Verify = *body.Verify

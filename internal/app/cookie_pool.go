@@ -648,7 +648,12 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
 	if !ok {
 		return CookieCheck{Detail: "拿不到出口：" + err.Error()}
 	}
-	defer releaseSlot(picked.ID)
+	held := true
+	defer func() {
+		if held {
+			releaseSlot(picked.ID)
+		}
+	}()
 	proxyURL := picked.URL
 	name := picked.Name
 	if name == "" {
@@ -659,6 +664,22 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
 	invalidateXSRF(a.Cookie)
 	_, err = getXSRF(a.Cookie, a.AuthUser, proxyURL)
 	took := time.Since(t0).Milliseconds()
+	if err != nil && isProxyError(err) && picked.ID > 0 {
+		// 出口连不上：熔断它，换池子里另一个出口再检测一次，免得把出口的锅算到 cookie 头上
+		recordProxyResult(picked.ID, false, err.Error())
+		releaseSlot(picked.ID)
+		if p2, ok2, _ := acquireSlot(0); ok2 {
+			picked = p2
+			proxyURL, name = p2.URL, p2.Name
+			if name == "" {
+				name = "直连"
+			}
+			_, err = getXSRF(a.Cookie, a.AuthUser, proxyURL)
+			took = time.Since(t0).Milliseconds()
+		} else {
+			held = false // 第一个 slot 已经释放过，别让 defer 再释放一次
+		}
+	}
 	if err != nil {
 		// 断网、被拦这类不是 cookie 的错，不动健康度（也不算成功）
 		if xsrfErrBlamesCookie(err) {
@@ -678,6 +699,8 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
 func explainCookieFailure(err error) string {
 	msg := err.Error()
 	switch {
+	case isProxyError(err):
+		return "出口代理连不上，不是 cookie 的问题（已熔断该出口）：" + strings.TrimPrefix(msg, proxyErrPrefix)
 	case strings.Contains(msg, "no SNlM0e"):
 		return "cookie 已失效：页面能打开但没有登录态，请求会被当匿名处理"
 	// sorry 要排在 302 前面：跳 /sorry 也是 302，那是出口被拦不是 cookie 失效

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -126,13 +127,25 @@ func getStdlibClient(proxyURL string) *http.Client {
 		DisableCompression:  false,
 		// 走代理时不强求 HTTP/2，部分代理不支持。
 		ForceAttemptHTTP2: false,
+		// 连代理 + CONNECT + TLS 握手合起来的上限（见 dialProxyConn / proxyRoundTripper）。
+		// 不设的话一个黑洞出口要等满 request_timeout（默认 180 秒）才失败。
+		DialContext:         dialProxyConn,
+		TLSHandshakeTimeout: proxySetupTimeout,
+		// 代理拒绝 CONNECT（例如提取代理过期后回 611「白名单不存在」）时给出能看懂的错误，
+		// 默认只有一句状态文本 "Authentication Required"，很像是 Google 在拒绝 cookie。
+		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
+			if res.StatusCode != 200 {
+				return fmt.Errorf("代理拒绝 CONNECT：HTTP %s（出口过期、白名单或代理账号问题，不是 cookie 的问题）", res.Status)
+			}
+			return nil
+		},
 	}
 	if u, err := url.Parse(proxyURL); err == nil {
 		t.Proxy = http.ProxyURL(u)
 	}
 	c := &http.Client{
 		Timeout:   time.Duration(timeout) * time.Second,
-		Transport: t,
+		Transport: &proxyRoundTripper{t: t, proxy: proxyURL},
 		// 跟 tls-client 一致：不自动跟随重定向（302 是诊断信号）
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse

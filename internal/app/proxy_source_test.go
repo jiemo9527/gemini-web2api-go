@@ -66,26 +66,31 @@ func TestProxyUsableExpired(t *testing.T) {
 	}
 }
 
-// withProxySourceEnv 清空代理池 / 提取源，打桩验活，结束后恢复。
+// withProxySourceEnv 清空代理池 / 提取源，打桩验活和探测，结束后恢复。
 func withProxySourceEnv(t *testing.T, verify func(string) error) {
 	t.Helper()
 	clean := func() {
 		_, _ = getDB().Exec(`DELETE FROM proxies`)
 		_, _ = getDB().Exec(`DELETE FROM proxy_sources`)
 		loadProxies()
+		proxySourceSchedMu.Lock()
+		proxySourceNextFetch = map[int64]time.Time{}
+		proxySourceNextProbe = map[int64]time.Time{}
+		proxySourceSchedMu.Unlock()
 	}
 	clean()
-	old := verifyProxyFn
+	oldV, oldP := verifyProxyFn, probeProxyFn
 	if verify == nil {
 		verify = func(string) error { return nil }
 	}
 	verifyProxyFn = verify
+	probeProxyFn = func(string) error { return nil }
 	rtMu.Lock()
 	oldCfg := rtVal
 	rtVal = RuntimeConfig{PerIPConcurrent: 5, PerIPRPM: 30, PerIPRPH: 80, ProxyCooldownMin: 120, RequestTimeout: 5}
 	rtMu.Unlock()
 	t.Cleanup(func() {
-		verifyProxyFn = old
+		verifyProxyFn, probeProxyFn = oldV, oldP
 		rtMu.Lock()
 		rtVal = oldCfg
 		rtMu.Unlock()
@@ -93,12 +98,14 @@ func withProxySourceEnv(t *testing.T, verify func(string) error) {
 	})
 }
 
-// fakeExtractAPI 每次调用返回 n 个新的 ip:port。
-func fakeExtractAPI(t *testing.T, n int) (*httptest.Server, *int64) {
+// fakeExtractAPI 每次调用按 num 参数返回 num 个新的 ip:port（不带 num 时 1 个）。
+func fakeExtractAPI(t *testing.T) (*httptest.Server, *int64) {
 	t.Helper()
 	var calls int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c := atomic.AddInt64(&calls, 1)
+		n := 1
+		fmt.Sscanf(r.URL.Query().Get("num"), "%d", &n)
 		for i := 0; i < n; i++ {
 			fmt.Fprintf(w, "10.%d.0.%d:%d\r\n", c, i+1, 8000+i)
 		}
@@ -117,70 +124,167 @@ func sourceProxies(id int64) []Proxy {
 	return out
 }
 
-func TestProxySourceRefillAndReplace(t *testing.T) {
-	withProxySourceEnv(t, nil)
-	srv, calls := fakeExtractAPI(t, 1)
-	id, err := proxySourceCreate(ProxySource{Name: "jp", APIURL: srv.URL, PoolSize: 3, TTLSec: 600, MaxFails: 2, Verify: true})
-	if err != nil {
-		t.Fatal(err)
+func TestWithBatchSize(t *testing.T) {
+	got := withBatchSize("http://a/iplist?custom=1&num=1&region=jp", 3)
+	if !strings.Contains(got, "num=3") || !strings.Contains(got, "region=jp") || !strings.Contains(got, "custom=1") {
+		t.Fatalf("num not rewritten: %s", got)
 	}
-	maintainProxySources()
-	ps := sourceProxies(id)
-	if len(ps) != 3 {
-		t.Fatalf("want 3 auto proxies, got %d", len(ps))
-	}
-	if *calls != 3 {
-		t.Fatalf("num=1 API should be called 3 times, got %d", *calls)
-	}
-	for _, p := range ps {
-		if p.ExpiresAt == 0 || !strings.HasPrefix(p.URL, "http://10.") {
-			t.Fatalf("bad auto proxy %+v", p)
-		}
-	}
-
-	// 一个到期、一个连续失败够数 → 下一轮各换掉一个
-	_, _ = getDB().Exec(`UPDATE proxies SET expires_at=? WHERE id=?`, time.Now().Unix()-1, ps[0].ID)
-	loadProxies()
-	recordProxyResult(ps[1].ID, false, "boom")
-	recordProxyResult(ps[1].ID, false, "boom")
-	maintainProxySources()
-	now := sourceProxies(id)
-	if len(now) != 3 {
-		t.Fatalf("pool should be refilled to 3, got %d", len(now))
-	}
-	for _, p := range now {
-		if p.ID == ps[0].ID || p.ID == ps[1].ID {
-			t.Fatalf("expired/failed proxy #%d should have been replaced", p.ID)
-		}
-	}
-	if *calls != 5 {
-		t.Fatalf("want 5 API calls total, got %d", *calls)
+	if got := withBatchSize("http://a/iplist?count=1", 3); got != "http://a/iplist?count=1" {
+		t.Fatalf("URL without num must be left alone: %s", got)
 	}
 }
 
-func TestProxySourceVerifyRejects(t *testing.T) {
+// 滚动提取：没到间隔不提；到了提一批；到上限不提。
+func TestProxySourceRollingFetch(t *testing.T) {
+	withProxySourceEnv(t, nil)
+	srv, calls := fakeExtractAPI(t)
+	id, err := proxySourceCreate(ProxySource{Name: "jp", APIURL: srv.URL + "/?num=1", BatchSize: 2,
+		FetchInterval: 60, MaxPool: 4, SoftTTL: 240, HardTTL: 360, Verify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	maintainProxySources() // 第一轮：池子空，马上提一批 2 个
+	if n := len(sourceProxies(id)); n != 2 || *calls != 1 {
+		t.Fatalf("first round: want 2 proxies / 1 call, got %d / %d", n, *calls)
+	}
+	maintainProxySources() // 还没到间隔、可用 2 个不算快空 → 不提
+	if *calls != 1 {
+		t.Fatalf("should wait for fetch interval, calls=%d", *calls)
+	}
+	// 拨快调度时钟：到间隔了 → 再提一批，到上限 4
+	proxySourceSchedMu.Lock()
+	proxySourceNextFetch[id] = time.Now().Add(-time.Second)
+	proxySourceSchedMu.Unlock()
+	maintainProxySources()
+	if n := len(sourceProxies(id)); n != 4 || *calls != 2 {
+		t.Fatalf("second batch: want 4 / 2, got %d / %d", n, *calls)
+	}
+	proxySourceSchedMu.Lock()
+	proxySourceNextFetch[id] = time.Now().Add(-time.Second)
+	proxySourceSchedMu.Unlock()
+	maintainProxySources() // 到上限了，不提
+	if *calls != 2 {
+		t.Fatalf("pool is full; should not fetch, calls=%d", *calls)
+	}
+	// 两批的到期时间要能错开（同批相同、不同批不同由入池时刻决定，这里只验有值）
+	for _, p := range sourceProxies(id) {
+		if p.SoftExpiresAt == 0 || p.ExpiresAt == 0 || p.SoftExpiresAt > p.ExpiresAt {
+			t.Fatalf("bad expiry %+v", p)
+		}
+	}
+}
+
+func TestProxySoftAndHardExpiry(t *testing.T) {
+	withProxySourceEnv(t, nil)
+	srv, _ := fakeExtractAPI(t)
+	id, _ := proxySourceCreate(ProxySource{Name: "e", APIURL: srv.URL + "/?num=1", BatchSize: 2, MaxPool: 10,
+		SoftTTL: 240, HardTTL: 360})
+	maintainProxySources()
+	ps := sourceProxies(id)
+	if len(ps) != 2 {
+		t.Fatalf("setup: want 2, got %d", len(ps))
+	}
+	now := time.Now().Unix()
+	_, _ = getDB().Exec(`UPDATE proxies SET soft_expires_at=? WHERE id=?`, now-1, ps[0].ID)
+	_, _ = getDB().Exec(`UPDATE proxies SET soft_expires_at=?, expires_at=? WHERE id=?`, now-10, now-1, ps[1].ID)
+	loadProxies()
+	if proxyUsableByID(ps[0].ID) {
+		t.Fatal("soft-expired proxy must not get new requests")
+	}
+	reapAutoProxies(map[int64]ProxySource{id: *proxySourceByID(id)})
+	left := map[int64]bool{}
+	for _, p := range sourceProxies(id) {
+		left[p.ID] = true
+	}
+	if !left[ps[0].ID] || left[ps[1].ID] {
+		t.Fatalf("soft-expired should stay until hard expiry; hard-expired should be deleted: %v", left)
+	}
+	if s := proxySourceByID(id); s.Retired != 1 {
+		t.Fatalf("retired count: %+v", s)
+	}
+}
+
+func TestProxySourceVerifyRejectsOnce(t *testing.T) {
+	var verifyCalls int64
 	withProxySourceEnv(t, func(u string) error {
+		atomic.AddInt64(&verifyCalls, 1)
 		if strings.Contains(u, ".0.1:") {
 			return errors.New("验活失败: 超时")
 		}
 		return nil
 	})
-	srv, _ := fakeExtractAPI(t, 2) // 每批里 .0.1 坏、.0.2 好
-	id, _ := proxySourceCreate(ProxySource{Name: "v", APIURL: srv.URL, PoolSize: 2, TTLSec: 600, Verify: true})
+	srv, _ := fakeExtractAPI(t)
+	id, _ := proxySourceCreate(ProxySource{Name: "v", APIURL: srv.URL + "/?num=1", BatchSize: 3, MaxPool: 10, Verify: true})
 	proxySourceMu.Lock()
-	res, err := refillProxySource(*proxySourceByID(id))
+	res, err := fetchProxyBatch(*proxySourceByID(id))
 	proxySourceMu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Added != 2 || res.Calls != 2 || len(res.Rejected) != 2 {
-		t.Fatalf("unexpected result %+v", res)
+	if res.Added != 2 || len(res.Rejected) != 1 || verifyCalls != 3 {
+		t.Fatalf("each candidate verified once, bad dropped: %+v verifyCalls=%d", res, verifyCalls)
 	}
+}
+
+func TestProxyProbeRemovesDead(t *testing.T) {
+	withProxySourceEnv(t, nil)
+	srv, _ := fakeExtractAPI(t)
+	id, _ := proxySourceCreate(ProxySource{Name: "p", APIURL: srv.URL + "/?num=1", BatchSize: 3, MaxPool: 10, ProbeInterval: 30})
+	maintainProxySources()
+	if len(sourceProxies(id)) != 3 {
+		t.Fatal("setup: want 3")
+	}
+	probeProxyFn = func(u string) error {
+		if strings.Contains(u, ".0.2:") {
+			return errors.New("代理拒绝 CONNECT：HTTP 611 白名单不存在")
+		}
+		return nil
+	}
+	probeSourceProxies(*proxySourceByID(id))
 	for _, p := range sourceProxies(id) {
-		if strings.Contains(p.URL, ".0.1:") {
-			t.Fatalf("bad proxy got into pool: %s", p.URL)
+		if strings.Contains(p.URL, ".0.2:") {
+			t.Fatal("dead proxy should be removed by probe")
 		}
 	}
+	if len(sourceProxies(id)) != 2 {
+		t.Fatal("healthy proxies must stay")
+	}
+}
+
+func TestAutoProxyFailOnceRemoved(t *testing.T) {
+	withProxySourceEnv(t, nil)
+	srv, _ := fakeExtractAPI(t)
+	id, _ := proxySourceCreate(ProxySource{Name: "f", APIURL: srv.URL + "/?num=1", BatchSize: 2, MaxPool: 2})
+	maintainProxySources()
+	ps := sourceProxies(id)
+	recordProxyResult(ps[0].ID, false, "upstream returned no content frame")
+	if proxyUsableByID(ps[0].ID) {
+		t.Fatal("auto proxy should leave rotation after one failure")
+	}
+	reapAutoProxies(map[int64]ProxySource{id: *proxySourceByID(id)})
+	for _, p := range sourceProxies(id) {
+		if p.ID == ps[0].ID {
+			t.Fatal("failed auto proxy should be deleted")
+		}
+	}
+}
+
+func TestPickPrefersNewestAutoProxy(t *testing.T) {
+	withProxySourceEnv(t, nil)
+	srv, _ := fakeExtractAPI(t)
+	id, _ := proxySourceCreate(ProxySource{Name: "n", APIURL: srv.URL + "/?num=1", BatchSize: 1, MaxPool: 10})
+	src := *proxySourceByID(id)
+	old, _ := autoProxyCreate(src, "http://10.99.0.1:1")
+	_, _ = getDB().Exec(`UPDATE proxies SET created_at=created_at-100 WHERE id=?`, old)
+	loadProxies()
+	newer, _ := autoProxyCreate(src, "http://10.99.0.2:1")
+	manual, _ := proxyCreate("m", "http://10.99.0.3:1", 1)
+	p, ok, _ := pickProxyPreferring(old, nil) // 即使账号绑着旧的，也挑最新的
+	if !ok || p.ID != newer {
+		t.Fatalf("want newest auto proxy #%d, got #%d", newer, p.ID)
+	}
+	releaseSlot(p.ID)
+	_ = manual
 }
 
 func TestProxySourceAPIErrorBacksOff(t *testing.T) {
@@ -191,14 +295,13 @@ func TestProxySourceAPIErrorBacksOff(t *testing.T) {
 		w.Write([]byte(`{"code":113,"msg":"请添加白名单"}`))
 	}))
 	defer srv.Close()
-	id, _ := proxySourceCreate(ProxySource{Name: "e", APIURL: srv.URL, PoolSize: 2})
+	id, _ := proxySourceCreate(ProxySource{Name: "e", APIURL: srv.URL})
 	maintainProxySources()
 	maintainProxySources() // 退避中，不应再打
 	if calls != 1 {
 		t.Fatalf("want 1 call under backoff, got %d", calls)
 	}
-	s := proxySourceByID(id)
-	if !strings.Contains(s.LastError, "白名单") {
+	if s := proxySourceByID(id); !strings.Contains(s.LastError, "白名单") {
 		t.Fatalf("last_error should carry API message, got %q", s.LastError)
 	}
 }
@@ -223,8 +326,8 @@ func TestProxySourceEmptyPoolDoesNotFallBackDirect(t *testing.T) {
 
 func TestProxySourceDeleteRemovesAutoProxies(t *testing.T) {
 	withProxySourceEnv(t, nil)
-	srv, _ := fakeExtractAPI(t, 2)
-	id, _ := proxySourceCreate(ProxySource{Name: "d", APIURL: srv.URL, PoolSize: 2})
+	srv, _ := fakeExtractAPI(t)
+	id, _ := proxySourceCreate(ProxySource{Name: "d", APIURL: srv.URL + "/?num=1", BatchSize: 2, MaxPool: 2})
 	if _, err := proxyCreate("manual", "http://127.0.0.1:1", 1); err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +349,10 @@ func TestNormalizeProxySource(t *testing.T) {
 		{Name: "", APIURL: "http://a"},
 		{Name: "a", APIURL: "ftp://a"},
 		{Name: "a", APIURL: "http://a", Scheme: "socks4"},
-		{Name: "a", APIURL: "http://a", PoolSize: 999},
+		{Name: "a", APIURL: "http://a", MaxPool: 999},
+		{Name: "a", APIURL: "http://a", FetchInterval: 5},
+		{Name: "a", APIURL: "http://a", SoftTTL: 500, HardTTL: 300},
+		{Name: "a", APIURL: "http://a", ProbeInterval: 3},
 	}
 	for _, s := range bad {
 		if err := normalizeProxySource(&s); err == nil {
@@ -254,7 +360,8 @@ func TestNormalizeProxySource(t *testing.T) {
 		}
 	}
 	s := ProxySource{Name: " a ", APIURL: " http://a ", Scheme: "SOCKS5"}
-	if err := normalizeProxySource(&s); err != nil || s.Scheme != "socks5" || s.PoolSize != 3 || s.MaxFails != 2 {
+	if err := normalizeProxySource(&s); err != nil || s.Scheme != "socks5" || s.BatchSize != 2 ||
+		s.FetchInterval != 60 || s.MaxPool != 8 {
 		t.Fatalf("normalize: %+v %v", s, err)
 	}
 }

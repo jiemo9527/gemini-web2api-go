@@ -652,12 +652,14 @@ const pages = {
           <span class="controls"><button class="btn" onclick="addProxySource()">+ 添加提取源</button></span>
         </h2>
         <details class="note">
-          <summary>自动从代理商的提取 API 拿 IP，到期 / 失败自动换</summary>
+          <summary>滚动提取短效 IP：错开入池、坏了就丢</summary>
           <div class="body">
             填一个返回 <code>ip:port</code> 列表的提取链接（纯文本每行一个，或 JSON；也认
-            <code>ip:port:user:pass</code>、<code>user:pass@ip:port</code>）。后台每 30 秒巡检：
-            自动代理<b>到期</b>、<b>连续失败达到阈值</b>或被手动禁用就删掉，再调 API 补到「维持数量」。
-            开了「验活」的话，新 IP 先经它访问一次 gemini.google.com，不通或被 Google 拦的直接丢弃。<br><br>
+            <code>ip:port:user:pass</code>、<code>user:pass@ip:port</code>）。链接里的 <code>num</code> 会按「每批个数」自动改写。<br>
+            <b>滚动提取</b>：每隔「提取间隔」提一批，池子满了就停；可用的不到 2 个时提前补。各批入池时间错开，不会整池同时过期。<br>
+            <b>坏了就丢</b>：入池前验活一次，不过直接丢；后台每隔「探测间隔」对每个 IP 做一次 CONNECT 握手，被拒或超时就删；
+            真实请求失败一次也删，请求本身换 IP 重试。<br>
+            <b>两段到期</b>：过了「软到期」不再分配新请求，过了「硬到期」删除。挑 IP 时优先最新提取的。<br><br>
             配了启用中的提取源后，即使池子暂时为空也<b>不会退回直连</b>（除非在设置里打开「无可用代理时退回直连」）。
             提取 API 本身直连调用，代理商要求白名单的话加本机出口 IP。
           </div>
@@ -665,13 +667,13 @@ const pages = {
         <div class="table-scroll">
           <table>
             <colgroup>
-              <col style="width:56px"><col style="width:120px"><col>
-              <col style="width:88px"><col style="width:96px"><col style="width:84px">
-              <col style="width:150px"><col style="width:440px">
+              <col style="width:48px"><col style="width:110px"><col style="min-width:160px">
+              <col style="width:80px"><col style="width:96px"><col style="width:190px">
+              <col style="width:96px"><col style="width:330px">
             </colgroup>
             <thead><tr>
               <th class="nw">ID</th><th class="nw">名称</th><th>提取 API</th><th class="nw">状态</th>
-              <th class="nw">在池 / 维持</th><th class="nw">有效期</th><th class="nw">最近提取</th><th class="nw">操作</th>
+              <th class="nw">可用 / 上限</th><th class="nw">节奏</th><th class="nw">最近提取</th><th class="nw">操作</th>
             </tr></thead>
             <tbody>${sources.map(s => `
               <tr>
@@ -679,12 +681,12 @@ const pages = {
                 <td class="truncate" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</td>
                 <td class="pre truncate" title="${escapeHtml(s.api_url)}">${escapeHtml(maskSecretURL(s.api_url))}</td>
                 <td class="nw">${s.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}</td>
-                <td class="num nw">${s.active < s.pool_size && s.enabled ? '<span class="badge warn">' + s.active + ' / ' + s.pool_size + '</span>' : s.active + ' / ' + s.pool_size}</td>
-                <td class="nw">${s.ttl_sec > 0 ? fmtDuration(s.ttl_sec) : t('不过期')}</td>
+                <td class="num nw" title="${t('已软到期、等删除')}: ${s.retired || 0}">${s.active < 2 && s.enabled ? '<span class="badge warn">' + s.active + ' / ' + s.max_pool + '</span>' : s.active + ' / ' + s.max_pool}${s.retired ? ' <span class="muted" style="font-size:12px">+' + s.retired + '</span>' : ''}</td>
+                <td class="nw" style="font-size:12px" title="${t('每批')} ${s.batch_size} · ${t('间隔')} ${fmtDuration(s.fetch_interval_sec)} · ${t('软/硬到期')} ${s.soft_ttl_sec ? fmtDuration(s.soft_ttl_sec) : '∞'}/${s.hard_ttl_sec ? fmtDuration(s.hard_ttl_sec) : '∞'} · ${t('探测')} ${s.probe_interval_sec ? fmtDuration(s.probe_interval_sec) : t('关')}">${s.batch_size}${LANG === 'en' ? '/' : ' 个/'}${fmtDuration(s.fetch_interval_sec)} · ${s.soft_ttl_sec ? fmtDuration(s.soft_ttl_sec) : '∞'}/${s.hard_ttl_sec ? fmtDuration(s.hard_ttl_sec) : '∞'}</td>
                 <td class="pre truncate" title="${escapeHtml(s.last_error || '')}">${s.last_fetch ? fmtAgoTs(s.last_fetch) : '—'}${s.last_error ? ' <span class="badge fail">' + escapeHtml(s.last_error) + '</span>' : ''}</td>
                 <td class="nw">
                   <span class="actions">
-                    <button class="btn muted" onclick="refreshProxySource(${s.id}, false)">立即补齐</button>
+                    <button class="btn muted" onclick="refreshProxySource(${s.id}, false)">立即提取</button>
                     <button class="btn muted" onclick="refreshProxySource(${s.id}, true)">换一批</button>
                     <button class="btn muted" onclick="testProxySource(${s.id})">测试</button>
                     <button class="btn muted" onclick="editProxySource(${s.id})">编辑</button>
@@ -730,7 +732,7 @@ const pages = {
                 <td class="truncate" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</td>
                 <td class="pre truncate" title="${escapeHtml(maskProxyAuth(p.url))}">${escapeHtml(maskProxyAuth(p.url))}</td>
                 <td class="nw">${p.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}</td>
-                <td class="nw">${p.source_id ? '<span class="badge muted" title="' + escapeHtml(srcName[p.source_id] || '') + '">' + t('自动') + ' #' + p.source_id + '</span> ' + (p.expires_at ? fmtLeftTs(p.expires_at) : '') : '<span class="muted">' + t('手工') + '</span>'}</td>
+                <td class="nw">${p.source_id ? '<span class="badge muted" title="' + escapeHtml(srcName[p.source_id] || '') + '">' + t('自动') + ' #' + p.source_id + '</span> ' + (p.soft_expires_at && p.soft_expires_at <= Date.now() / 1000 ? '<span class="badge muted">' + t('退役中') + '</span> ' : '') + (p.expires_at ? fmtLeftTs(p.expires_at) : '') : '<span class="muted">' + t('手工') + '</span>'}</td>
                 <td class="num nw">${p.fail_count > 0 ? '<span class="badge fail">' + p.fail_count + '</span>' : p.fail_count}</td>
                 <td class="pre truncate" title="${escapeHtml(t(p.last_error || ''))}">${escapeHtml(t(p.last_error) || '—')}</td>
                 <td class="nw">
@@ -1372,38 +1374,47 @@ function fmtLeftTs(ts) {
 }
 function proxySourceFields(s) {
   s = s || {};
+  const v = (x, d) => String(x !== undefined && x !== null ? x : d);
   return [
     { name: 'name', label: '名称', placeholder: 'udeal-jp', value: s.name || '', required: true },
     { name: 'api_url', label: '提取 API', placeholder: 'http://api.example.com/iplist?num=1&...', value: s.api_url || '', required: true,
-      hint: '每次请求返回一批 ip:port（纯文本或 JSON）。建议每次只取 1 个，补货时会按缺口多次调用' },
+      hint: '返回一批 ip:port（纯文本或 JSON）。链接里有 num 参数的话会按「每批个数」自动改写' },
     { name: 'scheme', label: '代理协议', value: s.scheme || 'http',
       options: [{ value: 'http', label: 'http' }, { value: 'https', label: 'https' },
                 { value: 'socks5', label: 'socks5' }, { value: 'socks5h', label: 'socks5h（远端解析 DNS）' }],
       hint: '提取结果没带协议时用这个。返回里自带 protocol 字段或完整 URL 的以返回为准' },
-    { name: 'pool_size', label: '维持数量', value: String(s.pool_size || 3),
-      hint: '池子里始终保持多少个这个源的可用 IP（1-50）。每个 IP 是独立的限流 slot' },
-    { name: 'ttl_min', label: '有效期（分钟）', value: String(s.ttl_sec !== undefined ? Math.round(s.ttl_sec / 60) : 30),
-      hint: '按代理商套餐填（如 5 / 30 / 60）。到期自动换新；0 = 不按时间换，只在失败时换' },
-    { name: 'max_fails', label: '失败几次就换', value: String(s.max_fails || 2),
-      hint: '自动 IP 连续失败达到这个次数就丢掉换新（手工代理仍是 5 次熔断）' },
+    { name: 'batch_size', label: '每批个数', value: v(s.batch_size, 2), hint: '每次提取几个（1-20）' },
+    { name: 'fetch_interval_sec', label: '提取间隔（秒）', value: v(s.fetch_interval_sec, 60),
+      hint: '每隔多久提一批（10-3600）。可用的不到 2 个时会提前补，最快 10 秒一次' },
+    { name: 'max_pool', label: '池子上限', value: v(s.max_pool, 8), hint: '可用 IP 到这个数就暂停提取（1-50）' },
+    { name: 'soft_ttl_min', label: '软到期（分钟）', value: v(s.soft_ttl_sec !== undefined ? s.soft_ttl_sec / 60 : undefined, 4),
+      hint: '入池多久后不再分配新请求（正在用的不受影响）。0 = 不限' },
+    { name: 'hard_ttl_min', label: '硬到期（分钟）', value: v(s.hard_ttl_sec !== undefined ? s.hard_ttl_sec / 60 : undefined, 6),
+      hint: '入池多久后删除，要 ≥ 软到期。0 = 不限' },
+    { name: 'probe_interval_sec', label: '探测间隔（秒）', value: v(s.probe_interval_sec, 30),
+      hint: '每隔多久对每个 IP 做一次 CONNECT 握手，不通就删（只握手不请求页面）。0 = 不探测，否则 10-3600' },
     { name: 'verify', label: '入池前验活', value: s.verify === false ? '0' : '1',
       options: [{ value: '1', label: '验活（推荐）' }, { value: '0', label: '不验活' }],
-      hint: '验活：新 IP 先经它访问一次 gemini.google.com，不通或被 Google 拦就丢弃，不进池子' },
+      hint: '新 IP 先经它访问一次 gemini.google.com，一次不过直接丢' },
   ];
 }
 function proxySourceBody(d) {
+  const num = (x) => { const n = parseFloat(x); return isNaN(n) ? 0 : n; };
   return {
     name: d.name, api_url: d.api_url, scheme: d.scheme,
-    pool_size: parseInt(d.pool_size, 10) || 0,
-    ttl_sec: Math.max(0, Math.round((parseFloat(d.ttl_min) || 0) * 60)),
-    max_fails: parseInt(d.max_fails, 10) || 0,
+    batch_size: Math.round(num(d.batch_size)),
+    fetch_interval_sec: Math.round(num(d.fetch_interval_sec)),
+    max_pool: Math.round(num(d.max_pool)),
+    soft_ttl_sec: Math.max(0, Math.round(num(d.soft_ttl_min) * 60)),
+    hard_ttl_sec: Math.max(0, Math.round(num(d.hard_ttl_min) * 60)),
+    probe_interval_sec: Math.max(0, Math.round(num(d.probe_interval_sec))),
     verify: d.verify === '1',
   };
 }
 async function addProxySource() {
   const data = await modalForm({
     title: '添加提取源',
-    desc: '自动从代理商的提取 API 拿 IP 放进代理池，到期 / 失败自动替换。',
+    desc: '按间隔滚动提取短效 IP 进代理池，验活 / 探测 / 请求失败都直接丢弃，到期自动删除。',
     fields: proxySourceFields(),
   });
   if (!data) return;
@@ -1414,7 +1425,7 @@ async function addProxySource() {
   });
   const j = await r.json();
   if (j.error) return flash(t('添加失败：') + t(j.error));
-  flash(t('提取源已添加，后台正在补货'));
+  flash(t('提取源已添加，后台正在提取'));
   setTimeout(refreshPage, 3000);
   await refreshPage();
 }
@@ -1460,8 +1471,8 @@ async function refreshProxySource(id, rotate) {
   flash(rotate ? '正在换一批…' : '正在提取…');
   const j = await api('api/proxy-sources/' + id + '/' + (rotate ? 'rotate' : 'refresh'), { method: 'POST' });
   const r = j.result || {};
-  let msg = (LANG === 'en' ? `Added ${r.added || 0}/${Math.max(0, r.need || 0)}, API calls ${r.calls || 0}`
-                           : `补入 ${r.added || 0}/${Math.max(0, r.need || 0)}，调用 API ${r.calls || 0} 次`);
+  let msg = (LANG === 'en' ? `Added ${r.added || 0}, dropped ${(r.rejected || []).length}, API calls ${r.calls || 0}`
+                           : `入池 ${r.added || 0} 个，丢弃 ${(r.rejected || []).length} 个，调用 API ${r.calls || 0} 次`);
   if (j.error) msg += '；' + t(j.error);
   if ((r.rejected || []).length) {
     await modalConfirm({ title: rotate ? '换一批结果' : '提取结果',
@@ -2045,6 +2056,10 @@ async function switchPage(name, force = false) {
   if (!force && name === currentPage) return;
   const seq = ++pageSeq;
   currentPage = name;
+  // 记进地址栏 hash：浏览器刷新 / 复制链接后还停在这一页，而不是回到概览
+  if (location.hash.slice(1) !== name) {
+    try { history.replaceState(null, '', '#' + name); } catch (e) { location.hash = name; }
+  }
 
   document.querySelectorAll('nav button').forEach(b =>
     b.classList.toggle('active', b.dataset.page === name));
@@ -2290,7 +2305,9 @@ function renderShell() {
       <main id="main"></main>
     </div>
   `;
-  switchPage('dashboard');
+  // 刷新后回到刷新前的那一页（hash 记的），不认识的值回概览
+  const initPage = decodeURIComponent(location.hash.slice(1));
+  switchPage(Object.prototype.hasOwnProperty.call(pages, initPage) ? initPage : 'dashboard');
   loadSideStat();
   checkUpdate(false);
 }
@@ -2662,22 +2679,33 @@ const I18N_EN = {
   'API 提取源': 'API extraction sources',
   '+ 添加提取源': '+ Add source',
   '添加提取源': 'Add extraction source',
-  '自动从代理商的提取 API 拿 IP，到期 / 失败自动换': 'Pull IPs from a provider extraction API; auto-replace on expiry / failure',
+  '滚动提取短效 IP：错开入池、坏了就丢': 'Rolling short-lived IPs: staggered intake, drop on any failure',
   '提取 API': 'Extraction API',
-  '在池 / 维持': 'Active / target',
+  '可用 / 上限': 'Active / max',
+  '节奏': 'Cadence',
+  '退役中': 'retiring',
+  '已软到期、等删除': 'Soft-expired, pending removal',
+  '每批': 'batch',
+  '间隔': 'every',
+  '软/硬到期': 'soft/hard TTL',
+  '探测': 'probe',
+  '关': 'off',
   '有效期': 'TTL',
   '最近提取': 'Last fetch',
-  '立即补齐': 'Refill now',
+  '立即提取': 'Fetch now',
   '换一批': 'Rotate all',
   '不过期': 'never',
   '来源 / 到期': 'Source / expiry',
   '自动': 'Auto',
   '手工': 'Manual',
   '已到期': 'expired',
-  '维持数量': 'Pool size',
+  '每批个数': 'Batch size',
+  '提取间隔（秒）': 'Fetch interval (s)',
+  '池子上限': 'Max pool',
+  '软到期（分钟）': 'Soft TTL (min)',
+  '硬到期（分钟）': 'Hard TTL (min)',
+  '探测间隔（秒）': 'Probe interval (s)',
   '代理协议': 'Proxy scheme',
-  '有效期（分钟）': 'TTL (minutes)',
-  '失败几次就换': 'Replace after N failures',
   '入池前验活': 'Verify before use',
   '验活（推荐）': 'Verify (recommended)',
   '不验活': 'No verification',
@@ -2690,7 +2718,7 @@ const I18N_EN = {
   '个代理（未入池）：': 'proxies (not added):',
   '失败：': 'Failed: ',
   '知道了': 'OK',
-  '提取源已添加，后台正在补货': 'Source added, refilling in background',
+  '提取源已添加，后台正在提取': 'Source added, fetching in background',
   '正在提取…': 'Fetching…',
   '正在换一批…': 'Rotating…',
   '正在调用提取 API…': 'Calling extraction API…',
