@@ -19,6 +19,7 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -112,4 +113,60 @@ func markProxyBrokenByURL(proxyURL string, err error) {
 	if id > 0 {
 		recordProxyResult(id, false, err.Error())
 	}
+}
+
+// autoProxyIdleTimeout 经自动代理的请求在没配 stream_idle_timeout_sec 时用的空闲超时。
+const autoProxyIdleTimeout = 45 * time.Second
+
+// autoProxyHeaderTimeout 经自动代理发出请求后等响应头的上限。StreamGenerate 先回头再流式
+// 吐内容，慢模型挂起也是拿到头之后卡在 body，所以这个上限只拦「出口把请求吞了、永远不回」。
+const autoProxyHeaderTimeout = 60 * time.Second
+
+// proxyIsAuto 这个 URL 是不是提取源拉来的自动代理。
+func proxyIsAuto(proxyURL string) bool {
+	if proxyURL == "" {
+		return false
+	}
+	proxyMu.RLock()
+	defer proxyMu.RUnlock()
+	for _, p := range proxyCache {
+		if p.URL == proxyURL {
+			return p.SourceID > 0
+		}
+	}
+	return false
+}
+
+func headerTimeoutFor(proxyURL string) time.Duration {
+	if proxyIsAuto(proxyURL) {
+		return autoProxyHeaderTimeout
+	}
+	return 0
+}
+
+// isMidStreamTransportErr 连接建好之后的传输层错误：中途断开、TLS 记录损坏、读超时、
+// 空闲看门狗掐断。不包括上游的业务错误（出错话术、降级、HTTP 状态码）和调用方取消。
+func isMidStreamTransportErr(err error) bool {
+	if err == nil || errors.Is(err, errUpstreamFailureReply) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var mde *ModelDowngradedError
+	if errors.As(err, &mde) {
+		return false
+	}
+	if errors.Is(err, errIdleTimeout) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	msg := err.Error()
+	for _, s := range []string{"bad record MAC", "connection reset", "broken pipe", "unexpected EOF",
+		"use of closed network connection", "tls:", "http2:", "Client.Timeout"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }

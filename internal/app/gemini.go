@@ -974,10 +974,16 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 			return res, err
 		}
 		if err != nil {
+			// 自动代理（提取型短效 IP）在连接建好之后出的传输层错误——读到一半断开、TLS 记录
+			// 损坏（bad record MAC）、空闲超时——基本是出口在请求中途死了。当成出口失败：
+			// 删掉它、外层换出口重来，而不是在同一个快死的出口上重试或干等。
+			if picked.SourceID > 0 && isMidStreamTransportErr(err) {
+				err = &ProxyError{Proxy: proxyURL, Err: err}
+			}
 			lastErr = err
 			// 出错话术不记进代理健康度：匿名直连也一样出，跟出口无关，算进去会误熔断。
 			// 空闲超时同理不记：首字节已经到了（出口通的），是上游开流后自己卡住，不是出口的锅。
-			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) {
+			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && (!errors.Is(err, errIdleTimeout) || isProxyError(err)) {
 				recordProxyResult(picked.ID, false, err.Error())
 			}
 			// 已经往客户端吐过内容就不能重试，否则会重复（思考链也算吐过）。
@@ -1214,6 +1220,11 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL 
 	onLine func(string) error) (int, []byte, int64, []string, error) {
 	sendAt := time.Now()
 	idle := time.Duration(rtCfg().StreamIdleTimeoutSec) * time.Second
+	// 经自动代理（短效 IP）时没配空闲超时也兜一个：出口在流中途死掉时连接往往不断开、
+	// 只是不再来数据，不掐的话要等满 request_timeout_sec（默认 180 秒）。
+	if idle <= 0 && proxyIsAuto(proxyURL) {
+		idle = autoProxyIdleTimeout
+	}
 	if proxyURL != "" {
 		// 走 stdlib 的 http.ProxyURL，已知能过 socks5/socks5h。
 		req, err := http.NewRequest("POST", endpoint, strings.NewReader(body))

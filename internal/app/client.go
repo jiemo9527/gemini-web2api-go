@@ -131,6 +131,8 @@ func getStdlibClient(proxyURL string) *http.Client {
 		// 不设的话一个黑洞出口要等满 request_timeout（默认 180 秒）才失败。
 		DialContext:         dialProxyConn,
 		TLSHandshakeTimeout: proxySetupTimeout,
+		// 自动代理吞了请求不回头时别等满整体超时（手工代理为 0，保持原行为）
+		ResponseHeaderTimeout: headerTimeoutFor(proxyURL),
 		// 代理拒绝 CONNECT（例如提取代理过期后回 611「白名单不存在」）时给出能看懂的错误，
 		// 默认只有一句状态文本 "Authentication Required"，很像是 Google 在拒绝 cookie。
 		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {

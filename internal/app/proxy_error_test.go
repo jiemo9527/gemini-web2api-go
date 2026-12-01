@@ -155,3 +155,48 @@ func TestRequestSwitchesProxyOnConnectReject(t *testing.T) {
 		t.Fatalf("account must not be blamed for proxy failures: %+v", a)
 	}
 }
+
+func TestMidStreamTransportErrClassification(t *testing.T) {
+	yes := []error{
+		errIdleTimeout,
+		io.ErrUnexpectedEOF,
+		errors.New("local error: tls: bad record MAC"),
+		errors.New("read tcp 1.2.3.4:5->6.7.8.9:10: connection reset by peer"),
+		fmt.Errorf("wrap: %w", io.ErrUnexpectedEOF),
+	}
+	no := []error{
+		nil,
+		errUpstreamFailureReply,
+		&ModelDowngradedError{Reported: "3.5 Flash-Lite"},
+		errors.New("upstream returned no content frame (raw 270 bytes)"),
+		errors.New("upstream HTTP 429: rate"),
+	}
+	for _, e := range yes {
+		if !isMidStreamTransportErr(e) {
+			t.Errorf("want transport error: %v", e)
+		}
+	}
+	for _, e := range no {
+		if isMidStreamTransportErr(e) {
+			t.Errorf("must not be transport error: %v", e)
+		}
+	}
+}
+
+func TestAutoProxyTimeouts(t *testing.T) {
+	withProxySourceEnv(t, nil)
+	id, _ := proxySourceCreate(ProxySource{Name: "t", APIURL: "http://127.0.0.1:1/x"})
+	src := *proxySourceByID(id)
+	if _, err := autoProxyCreate(src, "http://10.88.0.1:1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxyCreate("m", "http://10.88.0.2:1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if !proxyIsAuto("http://10.88.0.1:1") || proxyIsAuto("http://10.88.0.2:1") || proxyIsAuto("") {
+		t.Fatal("proxyIsAuto wrong")
+	}
+	if headerTimeoutFor("http://10.88.0.1:1") != autoProxyHeaderTimeout || headerTimeoutFor("http://10.88.0.2:1") != 0 {
+		t.Fatal("header timeout only for auto proxies")
+	}
+}
