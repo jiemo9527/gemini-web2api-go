@@ -525,11 +525,17 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 	var err error
 	proxyRetries := 0
 	avoid := map[int64]bool{} // 本次请求里连不上的出口
+	var sameAcct int64        // 出口被拦后换出口重试时，锁定原来那个号
 	for try := 0; try < maxCookieTries; try++ {
-		next, nextErr := streamGenerateOnceAvoid(prompt, latest, mc, pending, onDelta, onReasoning, exclude, avoid)
+		pickExclude := exclude
+		if sameAcct > 0 {
+			pickExclude = onlyAccount(sameAcct, exclude)
+			sameAcct = 0
+		}
+		next, nextErr := streamGenerateOnceAvoid(prompt, latest, mc, pending, onDelta, onReasoning, pickExclude, avoid)
 		// 换出口重试时池子已经没有别的可用出口：报上一次真实的代理错误（哪个出口、怎么坏的），
 		// 而不是笼统的 proxy_unavailable。
-		if proxyRetries > 0 && nextErr != nil && strings.Contains(nextErr.Error(), "proxy_unavailable") && isProxyError(err) {
+		if proxyRetries > 0 && nextErr != nil && strings.Contains(nextErr.Error(), "proxy_unavailable") && (isProxyError(err) || isExitBlocked(err)) {
 			kickProxySources()
 			return res, fmt.Errorf("%w（池子里没有别的可用出口了，已通知提取源补货）", err)
 		}
@@ -543,13 +549,16 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 			return res, err
 		}
 		res, err = next, nextErr
-		// 出口代理连不上：那个出口已经在 recordProxyResult 里熔断了，同一个号换个出口再来。
+		// 出口代理连不上，或出口被 Google 拦（/app 403）：那个出口已经熔断了，同一个号换个出口再来。
 		// 不占换号的次数；已经往客户端吐过内容就不能重来。
-		if isProxyError(err) && proxyRetries < maxProxyRetries &&
+		if (isProxyError(err) || isExitBlocked(err)) && proxyRetries < maxProxyRetries &&
 			(res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) {
 			proxyRetries++
 			if res != nil && res.ProxyID > 0 {
 				avoid[res.ProxyID] = true
+			}
+			if isExitBlocked(err) && res != nil && res.AccountID > 0 {
+				sameAcct = res.AccountID // 出口的问题，换出口不换号
 			}
 			logf("[proxy] 出口连不上，换一个出口重试（%d/%d）", proxyRetries, maxProxyRetries)
 			try--
@@ -560,6 +569,24 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 		}
 	}
 	return res, err
+}
+
+// onlyAccount 返回一个排除集：除 id 以外的启用账号全排除，让挑号只能挑到它。
+// 它本身在 base 里（被降级冷却等）就原样返回 base，交给正常挑号。
+func onlyAccount(id int64, base map[int64]bool) map[int64]bool {
+	if base[id] {
+		return base
+	}
+	out := map[int64]bool{}
+	for k, v := range base {
+		out[k] = v
+	}
+	for _, a := range accountList() {
+		if a.ID != id {
+			out[a.ID] = true
+		}
+	}
+	return out
 }
 
 func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pendingUpload,
@@ -681,6 +708,15 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 			}
 			return attrib(err)
 		}
+		// 经代理拿到的光秃秃 403（没有跳登录页、也不是没登录态）：多半是这个出口 IP
+		// 被 Google 拦了。记一次失败（带出口，自动停用要看是不是多个出口都这样），
+		// 熔断这个出口，交给外层换出口重试，不轮转也不换号。
+		if pickedOK && authFailWeak(err) {
+			markCookieByStatusVia(acct.ID, picked.ID, 403, err.Error())
+			recordProxyResult(picked.ID, false, err.Error())
+			logf("[cookie] 账号 #%d 经出口 %s 取页面被拒（%v），换出口重试", acct.ID, picked.Name, err)
+			return attrib(&exitBlockedError{ProxyID: picked.ID, Err: err})
+		}
 		// 取不到 SNlM0e 基本等于这个 cookie 已失效（页面把我们当匿名用户了）。
 		// 换号之前先给它一次机会：强制轮转一次再重取。
 		//
@@ -707,7 +743,7 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 		// 救不回来：是 cookie 的错就记一次失败，让面板上看得出是哪个号该换了；
 		// 断网、出口被拦不记（见 xsrfErrBlamesCookie）。然后换下一个。
 		if xsrfErrBlamesCookie(err) {
-			markCookieByStatus(acct.ID, 401, err.Error())
+			markCookieByStatusVia(acct.ID, picked.ID, 401, err.Error())
 		}
 		lastCookieErr = err
 		logf("[cookie] 账号 #%d 不可用，换下一个：%v", acct.ID, err)
@@ -1144,7 +1180,7 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 		return result, nil
 	}
 	if lastErr != nil {
-		markCookieByStatus(cookieID, lastStatus, lastErr.Error())
+		markCookieByStatusVia(cookieID, picked.ID, lastStatus, lastErr.Error())
 	}
 	return attrib(lastErr)
 }

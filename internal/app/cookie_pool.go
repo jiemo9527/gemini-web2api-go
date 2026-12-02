@@ -196,6 +196,8 @@ func accountByID(id int64) *CookieAccount {
 
 // accountDelete 删除一条。
 func accountDelete(id int64) error {
+	_ = clearAutoDisabled(id)
+	resetAuthFailExits(id)
 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
 	return err
 }
@@ -205,9 +207,20 @@ func accountSetStatus(id int64, status string) error {
 	if status != "enabled" && status != "disabled" {
 		return fmt.Errorf("非法状态 %q", status)
 	}
+	// 用户手动改状态：不再由自动复检接管（手动停用的号不能被自动启用回来）。
+	// 跟自动停用 / 自动恢复共用一把锁，免得复检探测期间用户手动停用、探测回来又给启用了。
+	accountStatusMu.Lock()
+	defer accountStatusMu.Unlock()
+	// 先清标记再改状态：清不掉就不改，免得手动停用的号之后被复检启用回来。
+	if err := clearAutoDisabled(id); err != nil {
+		return err
+	}
 	_, err := getDB().Exec(`UPDATE accounts SET status=? WHERE id=?`, status, id)
 	return err
 }
+
+// accountStatusMu 串行化「改状态 + 改自动停用标记」这两步。
+var accountStatusMu sync.Mutex
 
 // accountUpdateMeta 改 label / note（不动 cookie 本身）。
 func accountUpdateMeta(id int64, label, note string) error {
@@ -564,14 +577,92 @@ func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
 //
 // statusCode 为 0 表示压根没拿到响应（网络层失败）。
 func markCookieByStatus(id int64, statusCode int, errStr string) {
+	markCookieByStatusVia(id, 0, statusCode, errStr)
+}
+
+// markCookieByStatusVia 同 markCookieByStatus，并记下失败是从哪个出口（proxyID，0=直连）来的。
+// 自动停用要看失败是不是来自不同出口，见 autoDisableIfDead。
+func markCookieByStatusVia(id, proxyID int64, statusCode int, errStr string) {
 	switch {
 	case statusCode == 200:
 		markAccountResult(id, true, "")
 	case statusCode == 401 || statusCode == 403:
+		noteAuthFailExit(id, proxyID, authFailIsStrong(errStr))
 		markAccountResult(id, false, errStr)
 	default:
 		// 其余情况责任不在 cookie，不动它的健康度
 	}
+}
+
+// authFailIsStrong 这次鉴权失败是不是「cookie 确实失效」的可靠信号。
+//
+// 页面能打开却没有登录态（没有 SNlM0e）、或被重定向到登录页，跟走哪个出口无关，
+// 是可靠信号。光秃秃的 401/403 不是：出口 IP 被 Google 拦时 /app 同样回 403，
+// 实测同一个号在一个出口上 20 秒内连吃 3 个 403、换个出口马上就好。
+func authFailIsStrong(errStr string) bool {
+	return strings.Contains(errStr, "no SNlM0e") || strings.Contains(errStr, "accounts.google.com")
+}
+
+// authFailWeak 这个错误是不是「可能是出口问题」的 401/403（见 authFailIsStrong）。
+func authFailWeak(err error) bool {
+	var se *appPageStatusError
+	return errors.As(err, &se) && (se.Status == 401 || se.Status == 403) && !authFailIsStrong(err.Error())
+}
+
+// 当前这一串连续鉴权失败分别来自哪些出口、有没有可靠信号。只放内存：重启后从头计，
+// 最多让死号多被试几次，不会误停好号。成功一次就清掉。
+var (
+	authFailMu     sync.Mutex
+	authFailExits  = map[int64]map[int64]bool{}
+	authFailStrong = map[int64]bool{}
+)
+
+func noteAuthFailExit(id, proxyID int64, strong bool) {
+	if id <= 0 {
+		return
+	}
+	authFailMu.Lock()
+	defer authFailMu.Unlock()
+	if authFailExits[id] == nil {
+		authFailExits[id] = map[int64]bool{}
+	}
+	authFailExits[id][proxyID] = true
+	if strong {
+		authFailStrong[id] = true
+	}
+}
+
+func resetAuthFailExits(id int64) {
+	authFailMu.Lock()
+	delete(authFailExits, id)
+	delete(authFailStrong, id)
+	authFailMu.Unlock()
+}
+
+// authFailBlamesCookie 这一串失败能不能算到 cookie 头上：有可靠信号，或者至少来自
+// 两个不同出口。代理池不足两个出口时没法交叉验证，退回只看次数。
+func authFailBlamesCookie(id int64) bool {
+	authFailMu.Lock()
+	strong, exits := authFailStrong[id], len(authFailExits[id])
+	authFailMu.Unlock()
+	if strong || exits >= 2 {
+		return true
+	}
+	return usableProxyCount() < 2
+}
+
+// usableProxyCount 当前能用的出口数（启用、未过期、不在熔断冷却里）。
+func usableProxyCount() int {
+	proxyMu.RLock()
+	defer proxyMu.RUnlock()
+	now, cooldown := time.Now().Unix(), rtCfg().ProxyCooldownMin
+	n := 0
+	for _, p := range proxyCache {
+		if proxyUsable(p, now, cooldown) {
+			n++
+		}
+	}
+	return n
 }
 
 // markAccountResult 请求结束后回写结果：成功清零 fail_count 并记 last_ok_at；
@@ -587,6 +678,7 @@ func markAccountResult(id int64, ok bool, errStr string) {
 		return
 	}
 	if ok {
+		resetAuthFailExits(id)
 		_, _ = getDB().Exec(
 			`UPDATE accounts SET last_ok_at=?, fail_count=0, last_error='' WHERE id=?`,
 			time.Now().Unix(), id)
@@ -611,8 +703,11 @@ const maxCookieAuthFailures = 3
 // 坏号时它照样会被选中**，于是每个请求都要把它试一遍才轮到报错。而 fail_count 只有
 // 成功才清零，死号永远不会自己好，等于让每个请求都为它付一次 XSRF 往返。
 //
-// 停用而不是删除：cookie 是用户导入的数据，判断可能出错（比如出口连续被拦也可能
-// 表现成鉴权失败），留着让用户在面板上看到并自己决定。
+// 停用而不是删除：cookie 是用户导入的数据，判断可能出错，留着让用户在面板上看到并自己决定；
+// 被自动停用的号还会由 recoverAutoDisabledAccounts 定时换出口复检，能登录就自动恢复。
+//
+// 失败次数够了还要看来源：同一个出口上的 401/403 可能是那个 IP 被 Google 拦了，
+// 要么有可靠信号（没有登录态 / 跳登录页），要么失败来自至少两个不同出口，才停用。
 func autoDisableIfDead(id int64) {
 	var fails int64
 	var status string
@@ -621,10 +716,33 @@ func autoDisableIfDead(id int64) {
 	if err != nil || status != "enabled" || fails < maxCookieAuthFailures {
 		return
 	}
-	if _, err := getDB().Exec(
-		`UPDATE accounts SET status='disabled' WHERE id=? AND status='enabled'`, id); err == nil {
-		logf("[cookie] 账号 #%d 连续 %d 次鉴权失败，已自动停用", id, fails)
+	if !authFailBlamesCookie(id) {
+		logf("[cookie] 账号 #%d 连续 %d 次 403 都来自同一个出口，像是出口被拦，暂不停用", id, fails)
+		return
 	}
+	accountStatusMu.Lock()
+	defer accountStatusMu.Unlock()
+	// 锁内再确认一次还启用着：别的请求可能已经把它停了（自动或手动），那就不碰标记。
+	if getDB().QueryRow(`SELECT status FROM accounts WHERE id=?`, id).Scan(&status) != nil || status != "enabled" {
+		return
+	}
+	// 先写标记再停用：标记写不进去就不停（停了却没标记的号永远等不到复检）。
+	if markAutoDisabled(id) != nil {
+		return
+	}
+	// 条件里再带上 fail_count：判定到这里之间若有成功请求把计数清零了，就不停。
+	res, err := getDB().Exec(
+		`UPDATE accounts SET status='disabled' WHERE id=? AND status='enabled' AND fail_count>=?`,
+		id, maxCookieAuthFailures)
+	n := int64(0)
+	if err == nil {
+		n, _ = res.RowsAffected()
+	}
+	if n != 1 {
+		_ = clearAutoDisabled(id) // 计数已被成功请求清零，没停
+		return
+	}
+	logf("[cookie] 账号 #%d 连续 %d 次鉴权失败，已自动停用（之后会定时换出口复检）", id, fails)
 }
 
 // CookieCheck 是一次 cookie 有效性检测的结果。
@@ -683,7 +801,7 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
 	if err != nil {
 		// 断网、被拦这类不是 cookie 的错，不动健康度（也不算成功）
 		if xsrfErrBlamesCookie(err) {
-			markAccountResult(a.ID, false, err.Error())
+			markCookieByStatusVia(a.ID, picked.ID, 401, err.Error())
 		}
 		return CookieCheck{Detail: explainCookieFailure(err), ProxyName: name, TookMs: took}
 	}
@@ -908,6 +1026,8 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 	if hit.Cookie == c && hit.FailCount == 0 {
 		return accountSyncResult{ID: hit.ID, Action: "unchanged"}, nil
 	}
+	accountStatusMu.Lock()
+	defer accountStatusMu.Unlock()
 	reenable := hit.Status == "disabled" && hit.FailCount >= maxCookieAuthFailures
 	status := hit.Status
 	if reenable {
@@ -918,7 +1038,9 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 		c, status, hit.ID); err != nil {
 		return accountSyncResult{}, err
 	}
+	resetAuthFailExits(hit.ID) // 换了新 cookie，旧 cookie 的失败证据作废
 	if reenable {
+		_ = clearAutoDisabled(hit.ID)
 		logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)
 	}
 	return accountSyncResult{ID: hit.ID, Action: "updated"}, nil

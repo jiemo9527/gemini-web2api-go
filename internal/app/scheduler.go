@@ -29,6 +29,9 @@ func startScheduler() {
 		defer retention.Stop()
 		defer proxyReload.Stop()
 		defer rotate.Stop()
+		// 自动停用的号定时换出口复检（见 account_recover.go）
+		recoverTick := time.NewTicker(autoRecoverInterval)
+		defer recoverTick.Stop()
 
 		for {
 			select {
@@ -42,6 +45,8 @@ func startScheduler() {
 				loadProxies()
 			case <-rotate.C:
 				rotate.Reset(rotateAllAccounts())
+			case <-recoverTick.C:
+				recoverAutoDisabledAccounts()
 			}
 		}
 	}()

@@ -55,6 +55,22 @@ func isProxyError(err error) bool {
 	return errors.As(err, &pe) || strings.Contains(err.Error(), proxyErrPrefix)
 }
 
+// exitBlockedError 经代理抓 /app 拿到 401/403，但页面没跳登录、也不是「没登录态」：
+// 多半是这个出口 IP 被 Google 拦了。跟 ProxyError 一样换出口重试，但它不是代理连不上，
+// 文本保留原始的 "fetch /app: HTTP 403"。
+type exitBlockedError struct {
+	ProxyID int64
+	Err     error
+}
+
+func (e *exitBlockedError) Error() string { return e.Err.Error() }
+func (e *exitBlockedError) Unwrap() error { return e.Err }
+
+func isExitBlocked(err error) bool {
+	var eb *exitBlockedError
+	return errors.As(err, &eb)
+}
+
 // proxyRoundTripper 包一层 Transport，把「连接没建起来」的错误标成 *ProxyError。
 type proxyRoundTripper struct {
 	t     *http.Transport

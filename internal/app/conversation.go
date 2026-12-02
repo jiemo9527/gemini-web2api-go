@@ -27,7 +27,8 @@ type convState struct {
 	sapisid               string // 登录态算 SAPISIDHASH 用；匿名为空
 	isLogin               bool
 	accountID             int64
-	authuser              int // 登录号的账号序号（/u/N）；整条会话不变，匿名为 0
+	avoidProxies          map[int64]bool // 本次调用里被拦过的出口，换出口重试时避开
+	authuser              int            // 登录号的账号序号（/u/N）；整条会话不变，匿名为 0
 	proxyID               int64
 	proxyURL              string
 	updated               time.Time
@@ -230,7 +231,7 @@ func (e *convAccountUnusableError) Unwrap() error { return e.Err }
 // 先强制轮转一次再重取，救回来就把新 cookie 换进会话；救不回来且是 cookie 的错
 // （xsrfErrBlamesCookie）就记一次失败。之前这里失败直接返回，不计数也不换号，
 // 开着 multi_turn 时死号的 fail_count 永远是 0、一直显示健康，新会话每次轮到它都失败。
-func convXSRF(conv *convState, proxyURL string) (string, error) {
+func convXSRF(conv *convState, proxyURL string, proxyID int64) (string, error) {
 	tok, err := getXSRF(conv.cookie, conv.authuser, proxyURL)
 	if err == nil {
 		return tok, nil
@@ -241,6 +242,13 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 		markProxyBrokenByURL(proxyURL, err)
 		logf("[conv] 账号 #%d 的出口连不上：%v", conv.accountID, err)
 		return "", err
+	}
+	// 出口被拦的 403：记失败（带出口），熔断出口，不轮转。客户端重试会换出口。
+	if proxyID > 0 && authFailWeak(err) {
+		markCookieByStatusVia(conv.accountID, proxyID, 403, err.Error())
+		recordProxyResult(proxyID, false, err.Error())
+		logf("[conv] 账号 #%d 经出口取页面被拒：%v", conv.accountID, err)
+		return "", &exitBlockedError{ProxyID: proxyID, Err: err}
 	}
 	if acct := accountByID(conv.accountID); acct != nil {
 		if _, _, rerr := rotateAccount(*acct); rerr == nil {
@@ -255,7 +263,7 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 		}
 	}
 	if xsrfErrBlamesCookie(err) {
-		markCookieByStatus(conv.accountID, 401, err.Error())
+		markCookieByStatusVia(conv.accountID, proxyID, 401, err.Error())
 	}
 	logf("[conv] 账号 #%d 不可用：%v", conv.accountID, err)
 	return "", &convAccountUnusableError{AccountID: conv.accountID, Err: err}
@@ -267,7 +275,7 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
 	markProxyDemand()
-	p, slotOK, slotErr := acquireSlot(conv.proxyID)
+	p, slotOK, slotErr := acquireSlotAvoid(conv.proxyID, conv.avoidProxies)
 	if !slotOK {
 		return &StreamResult{}, slotErr
 	}
@@ -293,7 +301,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	// 登录态每轮要带 at（XSRF）；匿名不要。
 	xsrf := ""
 	if conv.isLogin && conv.cookie != "" {
-		tok, err := convXSRF(conv, proxyURL)
+		tok, err := convXSRF(conv, proxyURL, p.ID)
 		if err != nil {
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
 		}
@@ -463,6 +471,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 		if pickedOK {
 			recordProxyResult(p.ID, true, "")
 		}
+		if conv.isLogin {
+			markCookieByStatus(conv.accountID, 200, "") // 跟单轮一样，成功清掉这个号的连续失败
+		}
 		result := &StreamResult{
 			Emitted:          tracker.emitted,
 			EmittedReasoning: rtracker.emitted,
@@ -527,14 +538,22 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	exclude := map[int64]bool{}
 	var res *StreamResult
 	var err error
+	avoid := map[int64]bool{} // 出口被拦（/app 403）时换出口重试，不换号
+	exitRetries := 0
+	var retryAcct *CookieAccount
 	for try := 0; try < maxCookieTries; try++ {
 		if fresh {
-			conv = &convState{}
+			conv = &convState{avoidProxies: avoid}
 			// 有 cookie 池就用登录号（能力更全），否则匿名（首轮就地拿 session cookie）。
 			// #20 匿名优先：模型不需要登录态时不占号（多轮已被 gate 限成无图无工具，附件
 			// 恒无，所以第二个参数传 false）。必须在调用前短路：挑号会更新
 			// last_used_at，调了不用等于白占一轮。
-			if !anonFirstEligible(mc, false) {
+			if retryAcct != nil {
+				a := retryAcct
+				retryAcct = nil
+				conv.cookie, conv.sapisid, conv.isLogin = a.Cookie, extractSAPISID(a.Cookie), true
+				conv.accountID, conv.authuser, conv.proxyID = a.ID, a.AuthUser, a.ProxyID
+			} else if !anonFirstEligible(mc, false) {
 				a, _, perr := pickAccountForModel(mc, exclude)
 				if perr != nil {
 					// 换号时已经没号可挑：上一个号是取不到 XSRF，就报它，别说成降级
@@ -561,6 +580,17 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			}
 		}
 		res, err = runConversationTurn(prompt, mc, conv, onDelta, onReasoning)
+		// 新会话的出口被拦：同一个号换个出口再建会话。上游还没动，不占换号次数。
+		var blocked *exitBlockedError
+		if fresh && errors.As(err, &blocked) && exitRetries < maxProxyRetries {
+			exitRetries++
+			avoid[blocked.ProxyID] = true
+			if a := accountByID(conv.accountID); a != nil && a.Status == "enabled" {
+				retryAcct = a // 换出口不换号
+			}
+			try--
+			continue
+		}
 		// 新会话的号取不到 XSRF（convXSRF 里已记过失败）：排除它，换下一个号。
 		var unusable *convAccountUnusableError
 		if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
