@@ -343,18 +343,21 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	}
 	applyNoHangSlots(inner, mc.Mode, conv.isLogin)
 
-	innerJSON, _ := json.Marshal(inner)
-	outerJSON, _ := json.Marshal([]interface{}{nil, string(innerJSON)})
-
-	buildBody := func(at string) string {
-		form := url.Values{}
-		form.Set("f.req", string(outerJSON))
-		if at != "" {
-			form.Set("at", at)
+	buildBody := func() (string, error) {
+		packet, err := marshalGenerationPacket(inner)
+		if err != nil {
+			return "", err
 		}
-		return form.Encode()
+		form := url.Values{"f.req": {packet}}
+		if xsrf != "" {
+			form.Set("at", xsrf)
+		}
+		return form.Encode(), nil
 	}
-	body := buildBody(xsrf)
+	body, err := buildBody()
+	if err != nil {
+		return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
+	}
 
 	geminiHeaders := buildGeminiHeaders(conv.cookie, conv.sapisid, mc.HexID)
 	setAuthUserHeaders(geminiHeaders, conv.authuser)
@@ -408,6 +411,11 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
 				conv.cookie = merged
 			}
+		}
+		if statusCode == http.StatusOK && err == nil && tracker.emitted == "" && rtracker.emitted == "" && generationProfileDenied(string(raw)) {
+			// 1061：这个号用不了这个模型。新会话由上层换号，续接会话作废。
+			lastErr = &GenerationDeniedError{Requested: mc.Upstream, AccountID: conv.accountID}
+			break
 		}
 		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。
 		var mde *ModelDowngradedError
@@ -561,6 +569,15 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 					if try > 0 && errors.As(err, &unusable) {
 						break
 					}
+					// 剩下的全是用不了这个模型的号：上一个号也是 1061 就报池子整体用不了。
+					var deniedAll *GenerationDeniedError
+					if errors.As(perr, &deniedAll) {
+						var lastDenied *GenerationDeniedError
+						if try > 0 && !errors.As(err, &lastDenied) && err != nil {
+							break
+						}
+						return "", nil, &StreamResult{}, perr
+					}
 					var last *ModelDowngradedError
 					if try > 0 && errors.As(err, &last) {
 						// 换号时已经没号可挑：报上一个号真实的降级，补上解冻时间
@@ -596,6 +613,16 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
 			exclude[unusable.AccountID] = true
 			continue
+		}
+		if fresh && retryDeniedOnAnotherAccount(res, err, mc, exclude) {
+			continue
+		}
+		if !fresh {
+			// 续接会话绑死在原号上：1061 只记冷却，客户端重试时当新会话挑别的号。
+			var gde *GenerationDeniedError
+			if errors.As(err, &gde) && gde.AccountID > 0 {
+				markGenerationDenied(gde.AccountID, mc)
+			}
 		}
 		if !retryOnAnotherAccount(res, err, mc, exclude) || !fresh {
 			break

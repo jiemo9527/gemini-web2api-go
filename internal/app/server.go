@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const Version = "4.33.1-jm.9"
+const Version = "4.33.1-jm.10"
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	body, _ := json.Marshal(data)
@@ -365,6 +365,10 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}})
 			return
 		}
+		if gde, ok := err.(*GenerationDeniedError); ok {
+			writeGenerationDenied(w, gde)
+			return
+		}
 		writeJSON(w, 502, map[string]interface{}{"error": map[string]string{"message": "upstream error: " + err.Error()}})
 		return
 	}
@@ -648,6 +652,9 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 			if _, ok := err.(*PromptTooLongError); ok {
 				errObj["code"] = "context_length_exceeded"
 			}
+			if _, ok := err.(*GenerationDeniedError); ok {
+				errObj["code"] = "model_not_available"
+			}
 			writeEvent("response.failed", map[string]interface{}{
 				"type": "response.failed",
 				"response": map[string]interface{}{
@@ -678,6 +685,10 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 				"type":    "rate_limit_exceeded",
 				"code":    "ip_slot_full",
 			}})
+			return
+		}
+		if gde, ok := err.(*GenerationDeniedError); ok {
+			writeGenerationDenied(w, gde)
 			return
 		}
 		writeJSON(w, 502, map[string]interface{}{"error": map[string]string{"message": "upstream error: " + err.Error()}})

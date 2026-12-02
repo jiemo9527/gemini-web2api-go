@@ -2,6 +2,19 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 4.33.1-jm.10（fork）
+
+### 修复：普通号「用量」查询失败
+
+- Google 改了 `/usage` 页面结构：`getUsageInfo` 从 `viewer.rpcs` 挪到了 `viewer.if_can_see_usage_limits.rpcs`。旧解析找不到数据，个人号一律报「无法读取官方用量」，跟 jm.9 的改动无关。现在两处都读，新位置优先；用真实个人号页面验证能解析出 TIER1、5 小时池和周池。
+
+### 调整：Workspace 号用不了 Neon / Carbon 时自动换号
+
+- 为什么：个人付费号上，网关靠 `inner[49]=40` 绕开 Neon / Carbon 的浏览器校验（botguard）；Workspace（Dasher）号整单拒绝这个参数，回 `1061`「Gemini isn't available for your account」。改回 `49=0` 又被校验换成拒答话术（个人号同样如此），网页能用是因为浏览器带了真校验令牌，网关生成不了。所以同号没有补救办法。
+- 遇到 `1061`（且一个内容帧都没有）：不重发同号，不记 Cookie 失败、不熔断出口；按（账号, 上游 mode）记 6 小时冷却并换号。同一 mode 的别名一起跳过（Neon / Neon-thinking / 3.1-pro 都是 mode 3；Carbon / Argon 系列是 mode 8）。之后挑号直接绕开它，不看 `strict_model` 开关。单轮和新会话都换号；续接会话只记冷却，客户端重试时按新会话挑别的号。
+- 池里只剩用不了的号时返回 `400 model_not_available`，明确说明原因和建议（加个人付费号或改用 `gemini-4-hydrogen`），不再是笼统的 502。请求记录分类为 `model_not_available`，面板有说明。
+- 实测 Workspace 号（同一 cookie，单号直连）：能用 `gemini-4-hydrogen`、`-thinking`（4 Hydrogen High）、`gemini-3.6-flash`、`-thinking`、`gemini-3.8-flash`（都回报 4 Hydrogen）、`gemini-3.5-flash-lite`（回报 Auto）；`gemini-4-neon*`、`gemini-4-carbon` / `argon*` 回 `1061`；生图、画布、音乐、`3.5-flash-lite-thinking` 这一轮回 `1095` 空响应，但随后连 Hydrogen 也开始回 `1095`，判断是这个号当时被临时限流，不是这几个模型确定不支持，没有据此改动。
+
 ## 4.33.1-jm.9（fork）
 
 ### 修复：Workspace 账号和失效账号的「用量」显示

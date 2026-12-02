@@ -240,7 +240,7 @@ func anonFirstEligible(mc ModelConfig, hasAttachment bool) bool {
 func applyMode8Slots(inner []interface{}) {
 	inner[6] = []interface{}{1}
 	inner[30] = []interface{}{}
-	inner[49] = 40
+	inner[49] = paidModelCompatibilityTool
 	inner[68] = 2
 	inner[83] = 1
 	inner[91] = 1
@@ -258,7 +258,7 @@ func applyNoHangSlots(inner []interface{}, mode int, signedIn bool) {
 	// 5/5、-thinking 3/3，但 -thinking 只回报普通 "4 Neon"（High 没了）。Neon 只有付费号能用，
 	// 所以不用查档位。只在登录态发：匿名带 49=40 会 0.2 秒回空响应。
 	if mode == 3 && signedIn {
-		inner[49] = 40
+		inner[49] = paidModelCompatibilityTool
 	}
 }
 
@@ -548,6 +548,15 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 			}
 			return res, err
 		}
+		// 换号时剩下的全是用不了这个模型的号：上一次如果也是 1061，就报池子整体用不了。
+		var deniedAll *GenerationDeniedError
+		if try > 0 && errors.As(nextErr, &deniedAll) && deniedAll.Exhausted {
+			var last *GenerationDeniedError
+			if errors.As(err, &last) {
+				return res, nextErr
+			}
+			return res, err
+		}
 		res, err = next, nextErr
 		// 出口代理连不上，或出口被 Google 拦（/app 403）：那个出口已经熔断了，同一个号换个出口再来。
 		// 不占换号的次数；已经往客户端吐过内容就不能重来。
@@ -562,6 +571,9 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 			}
 			logf("[proxy] 出口连不上，换一个出口重试（%d/%d）", proxyRetries, maxProxyRetries)
 			try--
+			continue
+		}
+		if mc.PinAccountID == 0 && retryDeniedOnAnotherAccount(res, err, mc, exclude) {
 			continue
 		}
 		if !retryOnAnotherAccount(res, err, mc, exclude) {
@@ -902,8 +914,8 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 	}
 	// 带 49=40 时 inner[45] 临时对话不生效（2026-11-30 Ultra 号：49=40 成功 16 次，会话列表多出 16 条；
 	// 不带 49 的成功请求一条没留），自动删会话不能再以「临时对话开着」为由跳过。
-	tempChatHolds := temporaryChatEligible() && inner[49] != 40
-	// 视频还要在 inner[55] 指定画幅比例：[[16]]=16:9，[[17]]=9:16（抓包）。
+	tempChatHolds := temporaryChatEligible() && inner[49] != paidModelCompatibilityTool
+	// 视频还要在 inner[55] 指定画幅比例：[[16]]=16:9（抓包）。
 	if mc.Tool == toolVideo {
 		aspect := 16
 		if mc.VideoAspect == 17 {
@@ -912,21 +924,14 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 		inner[55] = []interface{}{[]interface{}{aspect}}
 	}
 
-	innerJSON, err := json.Marshal(inner)
+	packet, err := marshalGenerationPacket(inner)
 	if err != nil {
-		return nil, err
+		return attrib(err)
 	}
-	outer := []interface{}{nil, string(innerJSON)}
-	outerJSON, err := json.Marshal(outer)
-	if err != nil {
-		return nil, err
-	}
-
 	// 带 cookie 时必须多发一个表单字段 at（XSRF token），否则上游直接 400。
-	// 匿名请求不需要，getXSRF 对空 cookie 返回空串。见 xsrf.go。
 	buildBody := func(at string) string {
 		form := url.Values{}
-		form.Set("f.req", string(outerJSON))
+		form.Set("f.req", packet)
 		if at != "" {
 			form.Set("at", at)
 		}
@@ -1009,6 +1014,11 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 				cookieStr = merged
 				updateAccountCookie(cookieID, merged)
 			}
+		}
+		if !useWC && statusCode == http.StatusOK && err == nil && tracker.emitted == "" && rtracker.emitted == "" && generationProfileDenied(string(raw)) {
+			// 1061：这个号用不了这个模型（Workspace 号的 Neon/Carbon）。同号无解，交给上层换号；
+			// 不记账号失败、不熔断出口。
+			return attrib(&GenerationDeniedError{Requested: mc.Upstream, AccountID: cookieID})
 		}
 		// 降级不是出口或 cookie 的错，也不该重试：同一个号再发一次还是降级。
 		var mde *ModelDowngradedError

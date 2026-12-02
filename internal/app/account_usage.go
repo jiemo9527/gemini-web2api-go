@@ -78,6 +78,18 @@ func parseAccountUsage(body []byte) (AccountUsage, error) {
 		}
 	}
 parsed:
+	type usageRPC struct {
+		Usage *struct {
+			SubscriptionTier string `json:"subscriptionTier"`
+			Pools            []struct {
+				PoolType       string   `json:"poolType"`
+				PercentageUsed *float64 `json:"percentageUsed"`
+				GXU            struct {
+					WindowRefreshesAt string `json:"windowRefreshesAt"`
+				} `json:"gxu"`
+			} `json:"pools"`
+		} `json:"getUsageInfo"`
+	}
 	var frames []struct {
 		Data struct {
 			Viewer struct {
@@ -89,18 +101,11 @@ parsed:
 						IsDasherAccount bool `json:"isDasherAccount"`
 					} `json:"accountAttributes"`
 				} `json:"status"`
-				Rpcs struct {
-					Usage *struct {
-						SubscriptionTier string `json:"subscriptionTier"`
-						Pools            []struct {
-							PoolType       string   `json:"poolType"`
-							PercentageUsed *float64 `json:"percentageUsed"`
-							GXU            struct {
-								WindowRefreshesAt string `json:"windowRefreshesAt"`
-							} `json:"gxu"`
-						} `json:"pools"`
-					} `json:"getUsageInfo"`
-				} `json:"rpcs"`
+				Rpcs usageRPC `json:"rpcs"`
+				// 2026-12 起用量挪到按 canSeeUsageLimits 门控的分支下；旧位置保留兼容。
+				Gated struct {
+					Rpcs usageRPC `json:"rpcs"`
+				} `json:"if_can_see_usage_limits"`
 			} `json:"viewer"`
 		} `json:"data"`
 	}
@@ -121,7 +126,11 @@ parsed:
 	}
 	for _, f := range frames {
 		v := f.Data.Viewer
-		if v.Rpcs.Usage == nil {
+		usage := v.Gated.Rpcs.Usage
+		if usage == nil {
+			usage = v.Rpcs.Usage
+		}
+		if usage == nil {
 			// Workspace 账号：getUsageInfo 为 null（PERMISSION_DENIED），且明确 canSeeUsageLimits=false。
 			// 只有官方明说看不到才判 unsupported；gate 缺失仍当格式异常报错，不猜。
 			if g := v.Status.FeatureGates.CanSeeUsageLimits; g != nil && !*g {
@@ -129,8 +138,8 @@ parsed:
 			}
 			continue
 		}
-		u := AccountUsage{Status: "ok", SubscriptionTier: v.Rpcs.Usage.SubscriptionTier, Pools: []AccountUsagePool{}, Workspace: v.Status.AccountAttributes.IsDasherAccount}
-		for _, p := range v.Rpcs.Usage.Pools {
+		u := AccountUsage{Status: "ok", SubscriptionTier: usage.SubscriptionTier, Pools: []AccountUsagePool{}, Workspace: v.Status.AccountAttributes.IsDasherAccount}
+		for _, p := range usage.Pools {
 			if p.PercentageUsed == nil {
 				return AccountUsage{}, fmt.Errorf("usage pool missing percentage")
 			}

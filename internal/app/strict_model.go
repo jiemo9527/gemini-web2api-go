@@ -95,13 +95,37 @@ func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount
 			skip[id] = true
 		}
 	}
+	// 已知用不了这个模型的号（上游 1061，Workspace 号的 Neon/Carbon）：不看 strict_model，
+	// 一律跳过——派给它只会白跑一趟再换号。
+	denied, deniedSoonest := deniedAccounts(mc)
+	for id := range denied {
+		skip[id] = true
+	}
 	if a, ok := pickCookieAccountExcept(skip); ok {
 		return a, skip, nil
 	}
 	if len(skip) > 0 && hasCookie() {
+		// 剩下的号全是「用不了这个模型」：报 1061，而不是额度降级。
+		if len(denied) > 0 && onlyDeniedLeft(skip, exclude, denied) {
+			return nil, skip, &GenerationDeniedError{Requested: mc.Upstream, RetryAfter: deniedSoonest, Exhausted: true}
+		}
 		return nil, skip, &ModelDowngradedError{Requested: mc.Upstream, RetryAfter: soonest}
 	}
 	return nil, skip, nil
+}
+
+// onlyDeniedLeft：除了本次请求自己排除的号（它们的原因由调用方报），被跳过的启用账号
+// 全在 1061 名单里——也就是池子对这个模型只剩「用不了」的号。
+func onlyDeniedLeft(skip, exclude, denied map[int64]bool) bool {
+	for _, a := range accountList() {
+		if a.Status != "enabled" || !skip[a.ID] || (exclude[a.ID] && !denied[a.ID]) {
+			continue
+		}
+		if !denied[a.ID] {
+			return false
+		}
+	}
+	return true
 }
 
 // retryOnAnotherAccount 判断一次降级要不要换号重来，要的话先把这个号记进冷却和 exclude。
@@ -127,6 +151,16 @@ func writeModelDowngraded(w http.ResponseWriter, e *ModelDowngradedError) {
 		"message": e.Error(),
 		"type":    "insufficient_quota",
 		"code":    "model_downgraded",
+	}})
+}
+
+// writeGenerationDenied 回 400 model_not_available：池里剩下的号（Workspace）用不了这个模型。
+// 不是额度问题，重试没用：换模型或往池里加个人付费号。
+func writeGenerationDenied(w http.ResponseWriter, e *GenerationDeniedError) {
+	writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
+		"message": e.Error(),
+		"type":    "invalid_request_error",
+		"code":    "model_not_available",
 	}})
 }
 

@@ -288,6 +288,8 @@ func writeGeminiCallError(w http.ResponseWriter, err error) {
 		writeGeminiError(w, 400, e.Error())
 	case *RateLimitError:
 		writeGeminiError(w, 429, e.Error())
+	case *GenerationDeniedError:
+		writeGeminiError(w, 400, e.Error())
 	default:
 		writeGeminiError(w, 502, "upstream error: "+err.Error())
 	}

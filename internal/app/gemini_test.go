@@ -473,6 +473,9 @@ func TestClassifyError(t *testing.T) {
 	for _, c := range []struct{ in, want string }{
 		{"", ""},
 		{"upstream returned no content frame (raw 381 bytes)", "upstream_rejected"},
+		{errGenerationProfileDenied.Error(), "model_not_available"},
+		{(&GenerationDeniedError{Requested: "4 Neon", AccountID: 8}).Error(), "model_not_available"},
+		{(&GenerationDeniedError{Requested: "4 Neon", Exhausted: true}).Error(), "model_not_available"},
 		{"direct IP slot full: rpm limit reached (configure proxies to scale)", "rate_limited_local"},
 		{"all proxy slots full: rph limit reached", "rate_limited_local"},
 		{"upstream HTTP 302: <HTML><HEAD><meta ...", "blocked_sorry"},

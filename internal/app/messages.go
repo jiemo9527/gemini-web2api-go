@@ -565,11 +565,15 @@ func parseToolChoice(tc interface{}) (string, string) {
 func errorStatus(err error) int {
 	var ptl *PromptTooLongError
 	var mde *ModelDowngradedError
+	var gde *GenerationDeniedError
 	switch {
 	case errors.As(err, &ptl):
 		return 400
 	case errors.As(err, &mde):
 		return 429
+	case errors.As(err, &gde):
+		// 这个号 / 整池用不了所请求的模型：换个模型或加号才行，重试没用。
+		return 400
 	default:
 		return 502
 	}
