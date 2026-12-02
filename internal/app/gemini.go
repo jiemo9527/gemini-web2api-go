@@ -559,6 +559,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 
 func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), exclude map[int64]bool, avoid map[int64]bool) (*StreamResult, error) {
+	markProxyDemand()
 	var files []fileRef
 
 	// 先挑号，再按它上次绑的出口挑代理 —— 同一个账号要尽量固定从同一个 IP 出去，

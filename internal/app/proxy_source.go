@@ -16,6 +16,9 @@ package app
 //     （不请求页面），被拒或超时就删，不用等真实请求撞上去。
 //   - 请求失败：自动代理只要记一次失败（recordProxyResult）就删，请求本身换出口重试。
 //   - 挑出口时优先最新提取的。
+//   - 空闲缩池：idle_after 秒内没有真实请求就只维持 idle_pool 个（默认 2），省下空转的
+//     提取 / 验活流量；请求一来立刻恢复到 max_pool。
+//   - 验活和探测都不发 HTTP 请求：探测只建隧道，验活多一次 TLS 握手，各几百字节 / 几 KB。
 //
 // 自动代理和手工代理在请求路径上用同一套限流 slot；区别只在于生命周期由提取源管理。
 //
@@ -25,6 +28,7 @@ package app
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -37,7 +41,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	xproxy "golang.org/x/net/proxy"
 )
 
 type ProxySource struct {
@@ -52,12 +59,16 @@ type ProxySource struct {
 	SoftTTL       int    `json:"soft_ttl_sec"`       // 入池多久后不再分给新请求，0 = 不限
 	HardTTL       int    `json:"hard_ttl_sec"`       // 入池多久后删除，0 = 不限
 	ProbeInterval int    `json:"probe_interval_sec"` // 后台 CONNECT 探测间隔，0 = 不探测
+	IdlePool      int    `json:"idle_pool"`          // 空闲时只维持这么多，0 = 空闲时不提取
+	IdleAfter     int    `json:"idle_after_sec"`     // 多久没有真实请求算空闲，0 = 不区分空闲
 	Verify        bool   `json:"verify"`             // 入池前验活
 	LastFetch     int64  `json:"last_fetch"`
 	LastError     string `json:"last_error"`
 	FetchCount    int64  `json:"fetch_count"`
 	CreatedAt     int64  `json:"created_at"`
 	Active        int    `json:"active"`  // 可用（没软到期、没熔断）的自动代理数（只读）
+	Target        int    `json:"target"`  // 当前要维持的数量：忙时 = max_pool，空闲时 = idle_pool（只读）
+	Idle          bool   `json:"idle"`    // 当前是否处于空闲（只读）
 	Retired       int    `json:"retired"` // 已软到期、等硬到期删除的（只读）
 }
 
@@ -66,7 +77,6 @@ const (
 	proxySourceFetchTimeout = 20 * time.Second
 	proxyVerifyTimeout      = 10 * time.Second
 	proxyProbeTimeout       = 8 * time.Second
-	proxyVerifyURL          = "https://gemini.google.com/app"
 	proxyProbeTarget        = "gemini.google.com:443"
 	proxySourceMaxPool      = 50
 	// 池子快空时不等 fetch_interval，但两次提取至少隔这么久，免得提取 API 一直返回坏 IP 时被打爆
@@ -102,7 +112,8 @@ func schedDue(m map[int64]time.Time, id int64, now time.Time, every time.Duratio
 // ─── 存取 ─────────────────────────────────────────────────────────────────
 
 const proxySourceCols = `id, name, api_url, enabled, scheme, batch_size, fetch_interval_sec, pool_size,
-        soft_ttl_sec, ttl_sec, probe_interval_sec, verify, last_fetch, last_error, fetch_count, created_at`
+        soft_ttl_sec, ttl_sec, probe_interval_sec, idle_pool, idle_after_sec, verify, last_fetch, last_error,
+        fetch_count, created_at`
 
 func listProxySources() []ProxySource {
 	rows, err := getDB().Query(`SELECT ` + proxySourceCols + ` FROM proxy_sources ORDER BY id`)
@@ -115,11 +126,13 @@ func listProxySources() []ProxySource {
 		var s ProxySource
 		var enabled, verify int
 		if err := rows.Scan(&s.ID, &s.Name, &s.APIURL, &enabled, &s.Scheme, &s.BatchSize, &s.FetchInterval,
-			&s.MaxPool, &s.SoftTTL, &s.HardTTL, &s.ProbeInterval, &verify, &s.LastFetch, &s.LastError,
+			&s.MaxPool, &s.SoftTTL, &s.HardTTL, &s.ProbeInterval, &s.IdlePool, &s.IdleAfter, &verify,
+			&s.LastFetch, &s.LastError,
 			&s.FetchCount, &s.CreatedAt); err != nil {
 			continue
 		}
 		s.Enabled, s.Verify = enabled == 1, verify == 1
+		s.Target, s.Idle = s.poolTarget(time.Now())
 		out = append(out, s)
 	}
 	now := time.Now().Unix()
@@ -213,6 +226,12 @@ func normalizeProxySource(s *ProxySource) error {
 	if s.ProbeInterval < 0 || (s.ProbeInterval > 0 && s.ProbeInterval < 10) || s.ProbeInterval > 3600 {
 		return errors.New("探测间隔超出范围：0（不探测）或 [10, 3600] 秒")
 	}
+	if s.IdlePool < 0 || s.IdlePool > s.MaxPool {
+		return errors.New("空闲保留数超出范围 [0, 池子上限]")
+	}
+	if s.IdleAfter < 0 || (s.IdleAfter > 0 && s.IdleAfter < 60) || s.IdleAfter > 86400 {
+		return errors.New("空闲判定时间超出范围：0（不区分空闲）或 [60, 86400] 秒")
+	}
 	return nil
 }
 
@@ -221,10 +240,10 @@ func proxySourceCreate(s ProxySource) (int64, error) {
 		return 0, err
 	}
 	id, err := insertID(`INSERT INTO proxy_sources(name, api_url, enabled, scheme, batch_size, fetch_interval_sec,
-        pool_size, soft_ttl_sec, ttl_sec, probe_interval_sec, max_fails, verify, created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        pool_size, soft_ttl_sec, ttl_sec, probe_interval_sec, idle_pool, idle_after_sec, max_fails, verify, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		s.Name, s.APIURL, 1, s.Scheme, s.BatchSize, s.FetchInterval, s.MaxPool, s.SoftTTL, s.HardTTL,
-		s.ProbeInterval, 1, b2i(s.Verify), time.Now().Unix())
+		s.ProbeInterval, s.IdlePool, s.IdleAfter, 1, b2i(s.Verify), time.Now().Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -237,9 +256,9 @@ func proxySourceUpdate(id int64, s ProxySource) error {
 		return err
 	}
 	_, err := getDB().Exec(`UPDATE proxy_sources SET name=?, api_url=?, scheme=?, batch_size=?, fetch_interval_sec=?,
-        pool_size=?, soft_ttl_sec=?, ttl_sec=?, probe_interval_sec=?, verify=? WHERE id=?`,
+        pool_size=?, soft_ttl_sec=?, ttl_sec=?, probe_interval_sec=?, idle_pool=?, idle_after_sec=?, verify=? WHERE id=?`,
 		s.Name, s.APIURL, s.Scheme, s.BatchSize, s.FetchInterval, s.MaxPool, s.SoftTTL, s.HardTTL,
-		s.ProbeInterval, b2i(s.Verify), id)
+		s.ProbeInterval, s.IdlePool, s.IdleAfter, b2i(s.Verify), id)
 	if err == nil {
 		clearProxySourceBackoff(id)
 		resetProxySourceSchedule(id)
@@ -285,6 +304,39 @@ func b2i(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// ─── 空闲缩池 ─────────────────────────────────────────────────────────────
+
+// proxyDemandAt 最近一次真实请求（对话 / 生成）的时刻，unix 秒。启动时算作有请求，
+// 免得重启后第一个请求撞上空池。
+var proxyDemandAt atomic.Int64
+
+func init() { proxyDemandAt.Store(time.Now().Unix()) }
+
+// markProxyDemand 真实请求进来时调。从空闲转为忙时立刻让提取源按上限补货，
+// 不等下一个提取间隔。
+func markProxyDemand() {
+	now := time.Now().Unix()
+	prev := proxyDemandAt.Swap(now)
+	for _, s := range listProxySources() {
+		if s.Enabled && s.IdleAfter > 0 && now-prev >= int64(s.IdleAfter) {
+			resetProxySourceSchedule(s.ID)
+			kickProxySources()
+			logf("[proxy] 提取源 #%d %s 有请求了，恢复到上限 %d", s.ID, s.Name, s.MaxPool)
+		}
+	}
+}
+
+// poolTarget 现在该维持多少个：最近 idle_after 秒内有真实请求就是 max_pool，否则 idle_pool。
+func (s ProxySource) poolTarget(now time.Time) (int, bool) {
+	if s.IdleAfter <= 0 {
+		return s.MaxPool, false
+	}
+	if now.Unix()-proxyDemandAt.Load() < int64(s.IdleAfter) {
+		return s.MaxPool, false
+	}
+	return min(s.IdlePool, s.MaxPool), true
 }
 
 // ─── 后台巡检 ─────────────────────────────────────────────────────────────
@@ -336,10 +388,11 @@ func maintainProxySources() {
 			continue
 		}
 		usable := countUsableAutoProxies(s.ID)
-		if usable >= s.MaxPool {
+		target, _ := s.poolTarget(now)
+		if usable >= target {
 			continue
 		}
-		urgent := usable < 2 && now.Sub(time.Unix(s.LastFetch, 0)) >= proxySourceUrgentGap
+		urgent := usable < min(2, target) && now.Sub(time.Unix(s.LastFetch, 0)) >= proxySourceUrgentGap
 		every := time.Duration(s.FetchInterval) * time.Second
 		if !schedDue(proxySourceNextFetch, s.ID, now, every) {
 			if !urgent {
@@ -350,7 +403,7 @@ func maintainProxySources() {
 			proxySourceNextFetch[s.ID] = now.Add(every)
 			proxySourceSchedMu.Unlock()
 		}
-		if _, err := fetchProxyBatch(s); err != nil {
+		if _, err := fetchProxyBatch(s, target); err != nil {
 			logf("[proxy] 提取源 #%d %s 提取失败: %v", s.ID, s.Name, err)
 		}
 	}
@@ -412,10 +465,10 @@ type RefillResult struct {
 
 // fetchProxyBatch 提取一批放进池子（不超过上限）。调用方持有 proxySourceMu。
 // 池子空着时最多连调 proxySourceUrgentCalls 次，直到至少进来一个。
-func fetchProxyBatch(s ProxySource) (RefillResult, error) {
+func fetchProxyBatch(s ProxySource, target int) (RefillResult, error) {
 	res := RefillResult{}
 	usable := countUsableAutoProxies(s.ID)
-	res.Need = s.MaxPool - usable
+	res.Need = target - usable
 	if res.Need <= 0 {
 		return res, nil
 	}
@@ -468,7 +521,7 @@ func fetchProxyBatch(s ProxySource) (RefillResult, error) {
 	clearProxySourceBackoff(s.ID)
 	if res.Added > 0 || len(res.Rejected) > 0 {
 		logf("[proxy] 提取源 #%d %s 提取 %d 次：入池 %d，丢弃 %d（可用 %d/%d）", s.ID, s.Name, res.Calls,
-			res.Added, len(res.Rejected), usable+res.Added, s.MaxPool)
+			res.Added, len(res.Rejected), usable+res.Added, target)
 	}
 	if res.Added == 0 {
 		return res, errors.New("这批提取的出口都没通过验活")
@@ -557,49 +610,15 @@ func probeSourceProxies(s ProxySource) {
 // probeProxyFn 测试里替换掉。
 var probeProxyFn = probeProxyReal
 
-// probeProxyReal 只做 CONNECT 握手（http 代理）或建一次隧道（其他协议），不请求页面。
+// probeProxyReal 只建隧道（CONNECT / SOCKS5），不握 TLS、不请求页面，几百字节。
 func probeProxyReal(proxyURL string) error {
-	pu, err := url.Parse(proxyURL)
+	ctx, cancel := context.WithTimeout(context.Background(), proxyProbeTimeout)
+	defer cancel()
+	c, err := dialThroughProxy(ctx, proxyURL, proxyProbeTarget)
 	if err != nil {
-		return err
+		return fmt.Errorf("探测失败: %v", err)
 	}
-	if pu.Scheme != "http" {
-		// socks / https 代理：建隧道 + TLS 握手，同样不发 HTTP 请求
-		tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
-		defer tr.CloseIdleConnections()
-		ctx, cancel := context.WithTimeout(context.Background(), proxyProbeTimeout)
-		defer cancel()
-		req, _ := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+strings.TrimSuffix(proxyProbeTarget, ":443")+"/", nil)
-		resp, err := tr.RoundTrip(req)
-		if err != nil {
-			return fmt.Errorf("探测失败: %s", shortNetErr(err))
-		}
-		resp.Body.Close()
-		return nil
-	}
-	c, err := net.DialTimeout("tcp", pu.Host, proxyProbeTimeout)
-	if err != nil {
-		return fmt.Errorf("连不上代理: %s", shortNetErr(err))
-	}
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(proxyProbeTimeout))
-	req := "CONNECT " + proxyProbeTarget + " HTTP/1.1\r\nHost: " + proxyProbeTarget + "\r\n"
-	if pu.User != nil {
-		pass, _ := pu.User.Password()
-		req += "Proxy-Authorization: Basic " + basicAuth(pu.User.Username(), pass) + "\r\n"
-	}
-	req += "\r\n"
-	if _, err := io.WriteString(c, req); err != nil {
-		return fmt.Errorf("探测失败: %s", shortNetErr(err))
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		return fmt.Errorf("探测失败: %s", shortNetErr(err))
-	}
-	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
-		return fmt.Errorf("代理拒绝 CONNECT：HTTP %s %s", resp.Status, strings.TrimSpace(string(b)))
-	}
+	c.Close()
 	return nil
 }
 
@@ -875,43 +894,107 @@ var verifyProxyFn = verifyProxyReal
 
 func verifyProxy(u string) error { return verifyProxyFn(u) }
 
+// verifyProxyReal 入池验活：经代理建隧道到 gemini.google.com:443，完成一次 TLS 握手就算通过，
+// 不发 HTTP 请求。以前是完整 GET /app（Google 的响应头约 30KB + 页面压缩后约 146KB），
+// 提取型代理七成验不过、空闲时也在滚动补货，这一项占了空闲流量的绝大部分；握手只要几 KB。
+// 代价是查不出被 Google 拦（302 → /sorry）的出口——那种在真实请求时会被删掉、请求换出口重试。
 func verifyProxyReal(proxyURL string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), proxyVerifyTimeout)
+	defer cancel()
+	c, err := dialThroughProxy(ctx, proxyURL, proxyProbeTarget)
+	if err != nil {
+		return fmt.Errorf("验活失败: %v", err)
+	}
+	defer c.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(dl)
+	}
+	host := strings.TrimSuffix(proxyProbeTarget, ":443")
+	tc := tls.Client(c, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	if err := tc.HandshakeContext(ctx); err != nil {
+		return fmt.Errorf("验活失败: TLS 握手 %s", shortNetErr(err))
+	}
+	return nil
+}
+
+// dialProxyRaw 连代理本身的 TCP 连接（测试里包一层计字节数）。
+var dialProxyRaw = func(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+// dialThroughProxy 经代理建一条到 target 的隧道（http/https 代理用 CONNECT，socks5 用 SOCKS5）。
+// 代理拒绝时返回带状态码和正文的错误（如 611 白名单不存在）。
+func dialThroughProxy(ctx context.Context, proxyURL, target string) (net.Conn, error) {
 	pu, err := url.Parse(proxyURL)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true, ForceAttemptHTTP2: false,
-		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
-			if res.StatusCode != 200 {
-				b, _ := io.ReadAll(io.LimitReader(res.Body, 200))
-				return fmt.Errorf("代理拒绝 CONNECT：HTTP %s %s", res.Status, strings.TrimSpace(string(b)))
+	d := &net.Dialer{Timeout: proxyProbeTimeout}
+	switch pu.Scheme {
+	case "socks5", "socks5h":
+		var auth *xproxy.Auth
+		if pu.User != nil {
+			pass, _ := pu.User.Password()
+			auth = &xproxy.Auth{User: pu.User.Username(), Password: pass}
+		}
+		sd, err := xproxy.SOCKS5("tcp", pu.Host, auth, d)
+		if err != nil {
+			return nil, err
+		}
+		if cd, ok := sd.(xproxy.ContextDialer); ok {
+			c, err := cd.DialContext(ctx, "tcp", target)
+			if err != nil {
+				return nil, fmt.Errorf("SOCKS5 建隧道失败: %s", shortNetErr(err))
 			}
-			return nil
-		}}
-	defer tr.CloseIdleConnections()
-	c := &http.Client{
-		Timeout:   proxyVerifyTimeout,
-		Transport: tr,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+			return c, nil
+		}
+		return sd.Dial("tcp", target)
+	case "http", "https":
+	default:
+		return nil, fmt.Errorf("不支持的代理协议 %s", pu.Scheme)
 	}
-	req, _ := http.NewRequest(http.MethodGet, proxyVerifyURL, nil)
-	req.Header.Set("User-Agent", currentBrowserUA())
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	resp, err := c.Do(req)
+	c, err := dialProxyRaw(ctx, d, pu.Host)
 	if err != nil {
-		return fmt.Errorf("验活失败: %v", shortNetErr(err))
+		return nil, fmt.Errorf("连不上代理: %s", shortNetErr(err))
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	if resp.StatusCode == 200 {
-		return nil
+	if dl, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(dl)
 	}
-	if loc := resp.Header.Get("Location"); strings.Contains(loc, "/sorry/") {
-		return errors.New("验活失败: 出口已被 Google 拦截（302 → sorry）")
+	if pu.Scheme == "https" {
+		tc := tls.Client(c, &tls.Config{ServerName: pu.Hostname()})
+		if err := tc.HandshakeContext(ctx); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("和代理 TLS 握手失败: %s", shortNetErr(err))
+		}
+		c = tc
 	}
-	return fmt.Errorf("验活失败: HTTP %d", resp.StatusCode)
+	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
+	if pu.User != nil {
+		pass, _ := pu.User.Password()
+		req += "Proxy-Authorization: Basic " + basicAuth(pu.User.Username(), pass) + "\r\n"
+	}
+	req += "\r\n"
+	if _, err := io.WriteString(c, req); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("CONNECT 发送失败: %s", shortNetErr(err))
+	}
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		c.Close()
+		return nil, fmt.Errorf("CONNECT 无响应: %s", shortNetErr(err))
+	}
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		c.Close()
+		return nil, fmt.Errorf("代理拒绝 CONNECT：HTTP %s %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	if br.Buffered() > 0 {
+		// 代理在 200 之后不该再多发东西；有的话隧道里的字节对不上，当失败处理
+		c.Close()
+		return nil, errors.New("CONNECT 响应后有多余数据")
+	}
+	return c, nil
 }
 
 func shortNetErr(err error) string {

@@ -659,7 +659,8 @@ const pages = {
             <b>滚动提取</b>：每隔「提取间隔」提一批，池子满了就停；可用的不到 2 个时提前补。各批入池时间错开，不会整池同时过期。<br>
             <b>坏了就丢</b>：入池前验活一次，不过直接丢；后台每隔「探测间隔」对每个 IP 做一次 CONNECT 握手，被拒或超时就删；
             真实请求失败一次也删，请求本身换 IP 重试。<br>
-            <b>两段到期</b>：过了「软到期」不再分配新请求，过了「硬到期」删除。挑 IP 时优先最新提取的。<br><br>
+            <b>两段到期</b>：过了「软到期」不再分配新请求，过了「硬到期」删除。挑 IP 时优先最新提取的。<br>
+            <b>空闲缩池</b>：超过「空闲判定」没有真实请求时只维持「空闲时保留」个，请求一来立刻补回上限。验活和探测都不请求页面，流量很小。<br><br>
             配了启用中的提取源后，即使池子暂时为空也<b>不会退回直连</b>（除非在设置里打开「无可用代理时退回直连」）。
             提取 API 本身直连调用，代理商要求白名单的话加本机出口 IP。
           </div>
@@ -681,7 +682,7 @@ const pages = {
                 <td class="truncate" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</td>
                 <td class="pre truncate" title="${escapeHtml(s.api_url)}">${escapeHtml(maskSecretURL(s.api_url))}</td>
                 <td class="nw">${s.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}</td>
-                <td class="num nw" title="${t('已软到期、等删除')}: ${s.retired || 0}">${s.active < 2 && s.enabled ? '<span class="badge warn">' + s.active + ' / ' + s.max_pool + '</span>' : s.active + ' / ' + s.max_pool}${s.retired ? ' <span class="muted" style="font-size:12px">+' + s.retired + '</span>' : ''}</td>
+                <td class="num nw" title="${t('已软到期、等删除')}: ${s.retired || 0}">${s.active < Math.min(2, s.target) && s.enabled ? '<span class="badge warn">' + s.active + ' / ' + s.target + '</span>' : s.active + ' / ' + s.target}${s.idle && s.enabled ? ' <span class="badge muted" title="' + t('空闲中，只维持') + ' ' + s.idle_pool + '">' + t('空闲') + '</span>' : ''}${s.retired ? ' <span class="muted" style="font-size:12px">+' + s.retired + '</span>' : ''}</td>
                 <td class="nw" style="font-size:12px" title="${t('每批')} ${s.batch_size} · ${t('间隔')} ${fmtDuration(s.fetch_interval_sec)} · ${t('软/硬到期')} ${s.soft_ttl_sec ? fmtDuration(s.soft_ttl_sec) : '∞'}/${s.hard_ttl_sec ? fmtDuration(s.hard_ttl_sec) : '∞'} · ${t('探测')} ${s.probe_interval_sec ? fmtDuration(s.probe_interval_sec) : t('关')}">${s.batch_size}${LANG === 'en' ? '/' : ' 个/'}${fmtDuration(s.fetch_interval_sec)} · ${s.soft_ttl_sec ? fmtDuration(s.soft_ttl_sec) : '∞'}/${s.hard_ttl_sec ? fmtDuration(s.hard_ttl_sec) : '∞'}</td>
                 <td class="pre truncate" title="${escapeHtml(s.last_error || '')}">${s.last_fetch ? fmtAgoTs(s.last_fetch) : '—'}${s.last_error ? ' <span class="badge fail">' + escapeHtml(s.last_error) + '</span>' : ''}</td>
                 <td class="nw">
@@ -1391,11 +1392,15 @@ function proxySourceFields(s) {
       hint: '入池多久后不再分配新请求（正在用的不受影响）。0 = 不限' },
     { name: 'hard_ttl_min', label: '硬到期（分钟）', value: v(s.hard_ttl_sec !== undefined ? s.hard_ttl_sec / 60 : undefined, 6),
       hint: '入池多久后删除，要 ≥ 软到期。0 = 不限' },
+    { name: 'idle_pool', label: '空闲时保留', value: v(s.idle_pool, 2),
+      hint: '一段时间没有真实请求时只维持这么多个，省流量；请求一来立刻按「池子上限」补。0 = 空闲时不提取' },
+    { name: 'idle_after_min', label: '空闲判定（分钟）', value: v(s.idle_after_sec !== undefined ? s.idle_after_sec / 60 : undefined, 10),
+      hint: '多久没有真实请求算空闲。0 = 不区分空闲，一直按上限维持' },
     { name: 'probe_interval_sec', label: '探测间隔（秒）', value: v(s.probe_interval_sec, 30),
       hint: '每隔多久对每个 IP 做一次 CONNECT 握手，不通就删（只握手不请求页面）。0 = 不探测，否则 10-3600' },
     { name: 'verify', label: '入池前验活', value: s.verify === false ? '0' : '1',
       options: [{ value: '1', label: '验活（推荐）' }, { value: '0', label: '不验活' }],
-      hint: '新 IP 先经它访问一次 gemini.google.com，一次不过直接丢' },
+      hint: '新 IP 先经它和 gemini.google.com 做一次 TLS 握手（不请求页面，几 KB），一次不过直接丢' },
   ];
 }
 function proxySourceBody(d) {
@@ -1408,6 +1413,8 @@ function proxySourceBody(d) {
     soft_ttl_sec: Math.max(0, Math.round(num(d.soft_ttl_min) * 60)),
     hard_ttl_sec: Math.max(0, Math.round(num(d.hard_ttl_min) * 60)),
     probe_interval_sec: Math.max(0, Math.round(num(d.probe_interval_sec))),
+    idle_pool: Math.max(0, Math.round(num(d.idle_pool))),
+    idle_after_sec: Math.max(0, Math.round(num(d.idle_after_min) * 60)),
     verify: d.verify === '1',
   };
 }
@@ -2681,7 +2688,11 @@ const I18N_EN = {
   '添加提取源': 'Add extraction source',
   '滚动提取短效 IP：错开入池、坏了就丢': 'Rolling short-lived IPs: staggered intake, drop on any failure',
   '提取 API': 'Extraction API',
-  '可用 / 上限': 'Active / max',
+  '可用 / 上限': 'Active / target',
+  '空闲': 'idle',
+  '空闲中，只维持': 'Idle, keeping only',
+  '空闲时保留': 'Keep when idle',
+  '空闲判定（分钟）': 'Idle after (min)',
   '节奏': 'Cadence',
   '退役中': 'retiring',
   '已软到期、等删除': 'Soft-expired, pending removal',

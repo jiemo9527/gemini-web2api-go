@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS proxy_sources (
     batch_size   INTEGER NOT NULL DEFAULT 2,
     fetch_interval_sec INTEGER NOT NULL DEFAULT 60,
     probe_interval_sec INTEGER NOT NULL DEFAULT 30,
+    idle_pool    INTEGER NOT NULL DEFAULT 2,     -- 空闲时只维持这么多
+    idle_after_sec INTEGER NOT NULL DEFAULT 600, -- 多久没有真实请求算空闲，0 = 不区分
     max_fails    INTEGER NOT NULL DEFAULT 2,
     verify       INTEGER NOT NULL DEFAULT 1,
     last_fetch   INTEGER NOT NULL DEFAULT 0,
@@ -207,6 +209,9 @@ func getDB() *dbx {
 		_, _ = conn.Exec(`ALTER TABLE proxy_sources ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 2`)
 		_, _ = conn.Exec(`ALTER TABLE proxy_sources ADD COLUMN fetch_interval_sec INTEGER NOT NULL DEFAULT 60`)
 		_, _ = conn.Exec(`ALTER TABLE proxy_sources ADD COLUMN probe_interval_sec INTEGER NOT NULL DEFAULT 30`)
+		// jm.4：空闲缩池
+		_, _ = conn.Exec(`ALTER TABLE proxy_sources ADD COLUMN idle_pool INTEGER NOT NULL DEFAULT 2`)
+		_, _ = conn.Exec(`ALTER TABLE proxy_sources ADD COLUMN idle_after_sec INTEGER NOT NULL DEFAULT 600`)
 		db = conn
 		dbw = &dbx{conn}
 		logf("[db] opened dialect=%d driver=%s", curDialect, driver)

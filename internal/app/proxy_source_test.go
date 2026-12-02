@@ -1,8 +1,11 @@
 package app
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,6 +82,7 @@ func withProxySourceEnv(t *testing.T, verify func(string) error) {
 		proxySourceSchedMu.Unlock()
 	}
 	clean()
+	proxyDemandAt.Store(time.Now().Unix())
 	oldV, oldP := verifyProxyFn, probeProxyFn
 	if verify == nil {
 		verify = func(string) error { return nil }
@@ -216,7 +220,7 @@ func TestProxySourceVerifyRejectsOnce(t *testing.T) {
 	srv, _ := fakeExtractAPI(t)
 	id, _ := proxySourceCreate(ProxySource{Name: "v", APIURL: srv.URL + "/?num=1", BatchSize: 3, MaxPool: 10, Verify: true})
 	proxySourceMu.Lock()
-	res, err := fetchProxyBatch(*proxySourceByID(id))
+	res, err := fetchProxyBatch(*proxySourceByID(id), 10)
 	proxySourceMu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -363,5 +367,116 @@ func TestNormalizeProxySource(t *testing.T) {
 	if err := normalizeProxySource(&s); err != nil || s.Scheme != "socks5" || s.BatchSize != 2 ||
 		s.FetchInterval != 60 || s.MaxPool != 8 {
 		t.Fatalf("normalize: %+v %v", s, err)
+	}
+}
+
+func TestIdlePoolShrinksAndRecovers(t *testing.T) {
+	withProxySourceEnv(t, nil)
+	srv, calls := fakeExtractAPI(t)
+	id, err := proxySourceCreate(ProxySource{Name: "i", APIURL: srv.URL + "/?num=1", BatchSize: 2,
+		FetchInterval: 60, MaxPool: 6, IdlePool: 2, IdleAfter: 600, SoftTTL: 240, HardTTL: 360})
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := func() {
+		proxySourceSchedMu.Lock()
+		proxySourceNextFetch[id] = time.Now().Add(-time.Second)
+		proxySourceSchedMu.Unlock()
+	}
+	// 空闲：最后一次请求在 20 分钟前 → 只补到 2 个
+	proxyDemandAt.Store(time.Now().Add(-20 * time.Minute).Unix())
+	maintainProxySources()
+	due()
+	maintainProxySources()
+	if n := len(sourceProxies(id)); n != 2 {
+		t.Fatalf("idle: want 2 proxies, got %d (calls %d)", n, *calls)
+	}
+	if s := proxySourceByID(id); !s.Idle || s.Target != 2 {
+		t.Fatalf("idle state wrong: %+v", s)
+	}
+	before := *calls
+	due()
+	maintainProxySources()
+	if *calls != before {
+		t.Fatal("idle pool already at idle_pool; must not fetch")
+	}
+	// 来请求了 → 立刻按上限补，不等间隔
+	markProxyDemand()
+	maintainProxySources()
+	if n := len(sourceProxies(id)); n != 4 {
+		t.Fatalf("after demand: one batch should land immediately, got %d", n)
+	}
+	if s := proxySourceByID(id); s.Idle || s.Target != 6 {
+		t.Fatalf("busy state wrong: %+v", s)
+	}
+}
+
+func TestIdleAfterZeroMeansAlwaysBusy(t *testing.T) {
+	s := ProxySource{MaxPool: 8, IdlePool: 2, IdleAfter: 0}
+	proxyDemandAt.Store(time.Now().Add(-48 * time.Hour).Unix())
+	defer proxyDemandAt.Store(time.Now().Unix())
+	if n, idle := s.poolTarget(time.Now()); n != 8 || idle {
+		t.Fatalf("idle_after=0 should never shrink: %d %v", n, idle)
+	}
+}
+
+// 验活只做 CONNECT + TLS 握手：经一个真的 CONNECT 代理连到本地 TLS 服务器，
+// 断言握手成功且服务器一个 HTTP 请求都没收到。
+func TestVerifyIsHandshakeOnly(t *testing.T) {
+	var httpHits int64
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&httpHits, 1)
+	}))
+	defer tlsSrv.Close()
+	target := strings.TrimPrefix(tlsSrv.URL, "https://")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != http.MethodConnect {
+					return
+				}
+				up, err := net.Dial("tcp", target) // 不管客户端要连哪，都接到本地 TLS 服务器
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
+				go io.Copy(up, br)
+				io.Copy(c, up)
+			}(c)
+		}
+	}()
+	proxyURL := "http://" + ln.Addr().String()
+	// 本地证书不是 gemini.google.com 的，握手会因证书校验失败——但这证明隧道通了、
+	// 走到了 TLS 这一步；把校验失败和「代理拒绝 / 连不上」区分开即可。
+	err = verifyProxyReal(proxyURL)
+	if err == nil || !strings.Contains(err.Error(), "TLS 握手") {
+		t.Fatalf("want TLS-stage error through a working tunnel, got %v", err)
+	}
+	if atomic.LoadInt64(&httpHits) != 0 {
+		t.Fatal("verify must not send any HTTP request")
+	}
+	// 代理拒绝 CONNECT：在隧道阶段就失败
+	bad := fakeConnectProxy(t, "611 Authentication Required", "白名单不存在")
+	if err := verifyProxyReal(bad); err == nil || !strings.Contains(err.Error(), "611") {
+		t.Fatalf("want 611 rejection, got %v", err)
+	}
+	if err := probeProxyReal(bad); err == nil || !strings.Contains(err.Error(), "白名单不存在") {
+		t.Fatalf("probe: want rejection body, got %v", err)
+	}
+	if err := probeProxyReal(proxyURL); err != nil {
+		t.Fatalf("probe through working proxy should pass: %v", err)
 	}
 }

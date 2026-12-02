@@ -104,7 +104,7 @@ func handleAdminProxySourceItem(w http.ResponseWriter, r *http.Request) {
 				logf("[proxy] 提取源 #%d %s 手动换一批：移除 %d 个出口", id, src.Name, removed)
 			}
 			clearProxySourceBackoff(id)
-			res, err := fetchProxyBatch(*src)
+			res, err := fetchProxyBatch(*src, src.MaxPool)
 			proxySourceMu.Unlock()
 			out := map[string]interface{}{"result": res, "removed": removed}
 			if err != nil {
@@ -141,6 +141,8 @@ func readProxySourceBody(w http.ResponseWriter, r *http.Request) (ProxySource, b
 		SoftTTL       *int   `json:"soft_ttl_sec"`
 		HardTTL       *int   `json:"hard_ttl_sec"`
 		ProbeInterval *int   `json:"probe_interval_sec"`
+		IdlePool      *int   `json:"idle_pool"`
+		IdleAfter     *int   `json:"idle_after_sec"`
 		Verify        *bool  `json:"verify"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
@@ -151,7 +153,13 @@ func readProxySourceBody(w http.ResponseWriter, r *http.Request) (ProxySource, b
 	s := ProxySource{
 		Name: body.Name, APIURL: body.APIURL, Scheme: body.Scheme,
 		BatchSize: body.BatchSize, FetchInterval: body.FetchInterval, MaxPool: body.MaxPool,
-		SoftTTL: 240, HardTTL: 360, ProbeInterval: 30, Verify: true,
+		SoftTTL: 240, HardTTL: 360, ProbeInterval: 30, IdlePool: 2, IdleAfter: 600, Verify: true,
+	}
+	if body.IdlePool != nil {
+		s.IdlePool = *body.IdlePool
+	}
+	if body.IdleAfter != nil {
+		s.IdleAfter = *body.IdleAfter
 	}
 	if body.SoftTTL != nil {
 		s.SoftTTL = *body.SoftTTL
