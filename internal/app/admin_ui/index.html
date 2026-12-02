@@ -363,26 +363,101 @@
   .account-usage-tier { margin-bottom:6px; }
   .account-usage-pool { margin-bottom:6px; }
   .account-usage meter { display:block; width:100%; height:10px; }
+  /* Cookie 池按实际内容定高；用内容区宽度而不是屏宽判断是否能放下列。 */
+  .cookie-list { container: cookie-list / inline-size; overflow-x: auto; }
+  .cookie-list col.cookie-action-col { width: 15rem; }
+  .cookie-list th { white-space: normal; }
+  .cookie-list td { padding: 10px; }
+  .cookie-list .account-usage { min-width: 0; }
+  .cookie-list .badge { max-width: 100%; white-space: normal; }
+  .cookie-meta { margin-top: 4px; }
+  details.cookie-error { margin: 4px 0 0; }
+  .cookie-error > .hint { white-space: pre-wrap; }
+  .cookie-list .actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cookie-list .actions .btn { min-height: 34px; padding: 5px 4px; text-align: center;
+                              white-space: normal; overflow-wrap: anywhere; }
+  @media (pointer: coarse) { .cookie-list .actions .btn { min-height: 44px; } }
+  @container cookie-list (max-width: 53rem) {
+    .cookie-list table, .cookie-list tbody, .cookie-list tr { display: block; }
+    .cookie-list colgroup, .cookie-list thead { display: none; }
+    .cookie-list tbody tr { border: 1px solid var(--outline-soft); border-radius: 12px;
+                           padding: 4px 10px; margin-top: 8px; }
+    .cookie-list td { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+                      gap: 8px; padding: 7px 0; }
+    .cookie-list td::before { content: attr(data-label); color: var(--muted); font-size: 12px; }
+    .cookie-list td[colspan], .cookie-list .cookie-action-cell { display: block; }
+    .cookie-list td[colspan]::before, .cookie-list .cookie-action-cell::before { content: none; }
+  }
   /* 导入 Cookie 时粘贴框下面的识别预览 */
   .ck-extra { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
   .field label .req { color: var(--fail); }
   /* 导入 Cookie 的 JSON 框要宽一点，窄屏下别把弹窗撑爆 */
   .modal.wide { width: min(620px, 94vw); }
 
+  /* 视口边界：手机浏览器地址栏伸缩时 100vh 比可见区域高，支持 dvh 的用 dvh 贴住真实窗口 */
+  @supports (height: 100dvh) {
+    #app { min-height: 100dvh; }
+    .sidebar { height: 100dvh; }
+    .page-fill { height: calc(100dvh - var(--topbar-h) - 44px); }
+  }
+  .modal { max-height: calc(100vh - 32px); overflow-y: auto; }
+  @supports (height: 100dvh) { .modal { max-height: calc(100dvh - 32px); } }
+  .page-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .topbar-right { min-width: 0; }
+  .account-usage-msg { margin-bottom: 6px; white-space: normal; }
+
   @media (max-width: 1100px) { .grid-main { grid-template-columns: 1fr; } }
   @media (max-width: 900px) {
     #app { flex-direction: column; }
     .sidebar, .sidebar.collapsed { width: 100%; flex-basis: auto; height: auto;
-                                   position: static; padding: 8px 12px; }
-    .side-top { height: 48px; }
-    .sidebar nav { flex-direction: row; overflow-x: auto; margin-top: 2px; }
-    .sidebar.collapsed nav button { padding: 10px 16px; }
+                                   position: sticky; top: 0; z-index: 20; background: var(--bg);
+                                   padding: 4px 10px 6px; }
+    /* 窄屏没有可收起的侧栏，汉堡按钮没用；品牌行压矮 */
+    .side-top { height: 36px; }
+    .side-top .icon-btn { display: none; }
+    .sidebar.collapsed .brand-text { display: flex; }
+    .sidebar nav { flex-direction: row; overflow-x: auto; margin-top: 0; scrollbar-width: none; }
+    .sidebar nav::-webkit-scrollbar { display: none; }
+    .sidebar nav button, .sidebar.collapsed nav button { padding: 8px 14px; gap: 8px; }
     .sidebar.collapsed .nav-label { display: inline; }
     .side-foot { display: none; }
-    .topbar { padding: 0 14px; }
-    main { padding: 4px 14px 28px; }
+    .topbar { position: static; height: auto; min-height: 48px; padding: 6px 14px; gap: 10px; }
+    .page-title { font-size: 18px; }
+    main { padding: 4px 12px 24px; }
+    .panel, .card { padding: 16px 14px; }
     .grid-2 { grid-template-columns: 1fr; }
     .chart-wrap { height: 210px; }
+    /* 标题和右侧按钮组放不下就换行，而不是把标题挤成一字一行、把页面撑出横向滚动 */
+    h2 { flex-wrap: wrap; }
+    .controls { flex-wrap: wrap; }
+    /* 定高列表在手机上改为随内容增高、整页滚动：上方还叠着导航，
+       定高会形成页面和表格两层滚动 */
+    .page-fill, .panel.page-fill { height: auto; min-height: 0; }
+    #logContainer { flex: none !important; height: 65vh; }
+    #logStatsBanner { flex-wrap: wrap; gap: 4px; }
+    #logStatsBanner > span:last-child { display: none; }
+  }
+  @media (max-width: 640px) {
+    .topbar-right #healthText, .upd-pill > span { display: none; }
+    /* 列表表格在手机上改成卡片：每行一张卡，每格前面显示列名（labelTables 写入 data-label） */
+    table.cardable, table.cardable tbody, table.cardable tr { display: block; width: 100%; }
+    table.cardable colgroup, table.cardable thead { display: none; }
+    table.cardable tr { border: 1px solid var(--outline-soft); border-radius: 12px;
+                        padding: 6px 12px; margin-bottom: 10px; }
+    table.cardable tbody tr:hover { background: transparent; }
+    table.cardable tbody tr.row-dead { background: var(--fail-bg); }
+    table.cardable td { display: block; position: relative; padding: 7px 0 7px 96px; min-height: 32px;
+                        border-bottom: 1px dashed var(--outline-soft);
+                        white-space: normal; overflow: visible; max-width: none; text-overflow: clip; }
+    table.cardable td:last-child { border-bottom: none; }
+    table.cardable td::before { content: attr(data-label); position: absolute; left: 0; top: 8px; width: 88px;
+                                color: var(--muted); font-size: 12px; line-height: 1.4;
+                                font-family: var(--sans); white-space: normal; }
+    table.cardable td[colspan] { padding-left: 0; border: none; }
+    table.cardable td[colspan]::before { content: none; }
+    .account-usage { min-width: 0; }
+    .table-scroll { overflow: visible; }
+    .pager { justify-content: center; }
   }
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; animation: none !important; }
@@ -760,8 +835,8 @@ const pages = {
     const items = data.items || [];
     const deadN = items.filter(a => a.health === 'dead').length;
     return `
-      <div class="panel page-fill">
-        <h2>Cookie 池
+      <div class="panel">
+        <h2 id="cookie-pool-heading">Cookie 池
           <span class="controls">
             ${deadN > 0 ? '<span class="badge fail" style="margin-right:8px" title="' + t('这些号鉴权在失败，多半 cookie 过期了，建议用 Firefox 重新导出') + '">' + deadN + ' ' + t('疑似失效') + '</span>' : ''}
             <span class="badge ${data.enabled > 0 ? 'ok' : 'muted'}" style="margin-right:8px">${LANG === 'en' ? (data.enabled || 0) + ' active / ' + (data.total || 0) + ' total' : (data.enabled || 0) + ' 启用 / ' + (data.total || 0) + ' 共'}</span>
@@ -781,49 +856,48 @@ const pages = {
           </div>
         </details>
         <p class="hint">${LANG === 'en' ? 'Click Usage to query official Gemini limits. 5-minute cache; expires at window reset. Times use your browser timezone. No background polling.' : '点「用量」读取 Gemini 官方额度，缓存 5 分钟，窗口重置时提前失效。页面只自动读取缓存；时间按浏览器本地时区显示，不在后台轮询。'}</p>
-        <div class="table-scroll">
+        <div class="cookie-list" role="region" aria-labelledby="cookie-pool-heading" tabindex="0">
           <table>
             <colgroup>
-              <col style="width:48px"><col style="width:160px"><col style="width:80px">
-              <col style="width:150px"><col style="width:92px"><col style="width:64px">
-              <col style="width:150px"><col style="width:200px"><col><col style="width:150px">
+              <col><col style="width:13%"><col style="width:13%">
+              <col style="width:15%"><col style="width:19%"><col class="cookie-action-col">
             </colgroup>
             <thead><tr>
-              <th class="nw">ID</th><th class="nw">标签</th><th class="nw">状态</th>
-              <th class="nw">关键 Cookie</th><th class="nw">SAPISID</th><th class="nw">失败</th>
-              <th class="nw">最近成功</th><th class="nw">${LANG === 'en' ? 'Official usage / reset' : '官方用量 / 重置时间'}</th><th>最近错误</th><th class="nw">操作</th>
+              <th scope="col">账号</th><th scope="col">状态</th><th scope="col">关键 Cookie</th>
+              <th scope="col">最近成功</th><th scope="col">官方用量 / 重置时间</th><th scope="col">操作</th>
             </tr></thead>
             <tbody>${items.map(a => `
               <tr class="${a.health === 'dead' ? 'row-dead' : ''}">
-                <td class="num nw">${a.id}</td>
-                <td class="truncate" title="${escapeHtml(a.label || '')}">${a.label ? escapeHtml(a.label) : '<span class="badge muted">未命名</span>'}${a.authuser > 0 ? ` <span class="badge muted" title="${LANG === 'en' ? 'Account index: requests go to /u/' + a.authuser + '/' : '账号序号：请求走 /u/' + a.authuser + '/'}">/u/${a.authuser}</span>` : ''}</td>
-                <td class="nw">${
+                <td><div><div title="${escapeHtml(a.label || '')}">${a.label ? escapeHtml(a.label) : '<span class="badge muted">未命名</span>'}${a.authuser > 0 ? ` <span class="badge muted" title="${LANG === 'en' ? 'Account index: requests go to /u/' + a.authuser + '/' : '账号序号：请求走 /u/' + a.authuser + '/'}">/u/${a.authuser}</span>` : ''}</div>
+                  <div class="hint cookie-meta">#${a.id} · SAPISID ${a.sapisid_tail ? '…' + escapeHtml(a.sapisid_tail) : '—'}</div>
+                </div></td>
+                <td><div>${
                   a.health === 'dead' ? '<span class="badge fail" title="鉴权在失败，多半 cookie 过期了，建议用 Firefox 重新导出">疑似失效</span>'
                   : a.health === 'disabled' ? '<span class="badge muted">禁用</span>'
                   : a.health === 'unknown' ? '<span class="badge warn" title="还没成功用过，点「检测」确认">待检测</span>'
                   : '<span class="badge ok">正常</span>'
-                }</td>
-                <td class="nw" title="${LANG === 'en' ? 'Total ' + a.cookie_count + ' cookies, key items: ' + (a.key_cookies||[]).join(' / ') : '共 ' + a.cookie_count + ' 个 cookie，关键项：' + (a.key_cookies||[]).join(' / ')}">
+                }
+                  <div class="hint cookie-meta"><span>失败</span> ${a.fail_count > 0 ? `<span class="badge fail">${a.fail_count}</span>` : 0}</div>
+                  ${a.last_error ? `<details class="note cookie-error"><summary>最近错误</summary><div class="hint">${escapeHtml(t(a.last_error))}</div></details>` : ''}
+                </div></td>
+                <td title="${LANG === 'en' ? 'Total ' + a.cookie_count + ' cookies, key items: ' + (a.key_cookies||[]).join(' / ') : '共 ' + a.cookie_count + ' 个 cookie，关键项：' + (a.key_cookies||[]).join(' / ')}"><div>
                   <span class="badge ${a.has_1psidts && a.has_osid ? 'ok' : 'warn'}">${(a.key_cookies||[]).length}/10 项</span>
                   ${a.has_1psidts ? '' : '<span class="badge warn" title="缺 __Secure-1PSIDTS，首次保活会尝试补发；失败请用 Firefox 重新导出">缺 TS</span>'}
                   ${a.has_osid ? '' : '<span class="badge warn" title="缺 OSID：gemini.google.com 现在要求这一项，缺了会被跳去登录页。请在 gemini.google.com 页面重新导出">缺 OSID</span>'}
-                </td>
-                <td class="pre nw">${a.sapisid_tail ? '…' + escapeHtml(a.sapisid_tail) : '—'}</td>
-                <td class="num nw">${a.fail_count > 0 ? '<span class="badge fail">' + a.fail_count + '</span>' : 0}</td>
-                <td class="nw" style="font-size:12px;color:var(--muted)">${a.last_ok_at ? fmt.ts(a.last_ok_at) : '—'}</td>
-                <td id="account-usage-${a.id}" data-usage-account="${a.id}" class="account-usage" aria-live="polite">${renderAccountUsage(null)}</td>
-                <td class="pre truncate" title="${escapeHtml(t(a.last_error || ''))}">${escapeHtml(t(a.last_error) || '—')}</td>
-                <td class="nw">
+                </div></td>
+                <td><span class="hint">${a.last_ok_at ? fmt.ts(a.last_ok_at) : '—'}</span></td>
+                <td class="account-usage"><div id="account-usage-${a.id}" data-usage-account="${a.id}" aria-live="polite">${renderAccountUsage(null)}</div></td>
+                <td class="cookie-action-cell">
                   <span class="actions">
                     <button class="btn muted" onclick="loadAccountUsage(${a.id}, this)">${LANG === 'en' ? 'Usage' : '用量'}</button>
                     <button class="btn muted" onclick="checkCookieAcct(${a.id}, this)">检测</button>
                     <button class="btn muted" onclick="rotateCookieAcct(${a.id}, this)">保活</button>
                     <button class="btn muted" onclick="toggleCookieAcct(${a.id})">${a.status === 'enabled' ? '禁用' : '启用'}</button>
-                    <button class="btn muted" onclick="editCookieAcct(${a.id}, ${JSON.stringify(a.label || '').replace(/"/g, '&quot;')}, ${JSON.stringify(a.note || '').replace(/"/g, '&quot;')}, ${a.authuser || 0}, ${a.proxy_id || 0})">编辑</button>
+                    <button class="btn muted" data-cookie-edit="${escapeHtml(JSON.stringify([a.id, a.label || '', a.note || '', a.authuser || 0, a.proxy_id || 0]))}">编辑</button>
                     <button class="btn danger" onclick="delCookieAcct(${a.id})">删除</button>
                   </span>
                 </td>
-              </tr>`).join('') || '<tr><td colspan="10" class="empty">Cookie 池是空的。点「+ 导入 Cookie」加一个登录态账号。</td></tr>'}
+              </tr>`).join('') || '<tr><td colspan="6" class="empty">Cookie 池是空的。点「+ 导入 Cookie」加一个登录态账号。</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -1519,8 +1593,10 @@ function renderAccountUsage(u) {
     const tierText = tierName ? `${tierName} (${u.subscription_tier})` : String(u.subscription_tier);
     out += `<div class="account-usage-tier"><span class="badge muted" title="${en ? 'Subscription tier reported by Gemini' : 'Gemini 返回的套餐等级'}">${en ? 'Plan: ' : '套餐：'}${escapeHtml(tierText)}</span></div>`;
   }
-  if (u.status === 'error') out += `<div class="badge warn" title="${escapeHtml(u.error || '')}">${en ? 'Fetch failed' : '获取失败'}${u.fetched_at ? (en ? ' · stale data' : ' · 旧数据') : ''}</div>`;
-  if (u.status === 'unsupported') out += `<span class="hint">${en ? 'Usage not provided for this account' : '此账号未提供官方用量'}</span>`;
+  if (u.status === 'error') out += `<div class="account-usage-msg"><span class="badge warn" title="${escapeHtml(u.error || '')}">${en ? 'Fetch failed' : '获取失败'}${u.fetched_at ? (en ? ' · stale data' : ' · 旧数据') : ''}</span>${u.error ? `<div class="hint">${escapeHtml(u.error)}</div>` : ''}</div>`;
+  if (u.status === 'unsupported') out += u.workspace
+    ? `<div class="account-usage-msg"><span class="badge muted" title="${en ? 'Google does not expose usage limits for Workspace accounts (the official /usage page has none either)' : 'Google 不向 Workspace 账号开放用量额度（官方 /usage 页同样没有）'}">Workspace</span> <span class="hint">${en ? 'No official usage for Workspace accounts' : 'Workspace 账号官方不提供用量'}</span></div>`
+    : `<span class="hint">${en ? 'Usage not provided for this account' : '此账号未提供官方用量'}</span>`;
   out += pools.map(p => {
     const name = p.pool_type === 'GXU_FIVE_HOURLY' ? (en ? '5-hour' : '五小时') : p.pool_type === 'GXU_WEEKLY' ? (en ? 'Weekly' : '每周') : String(p.pool_type || '');
     const used = Math.max(0, Math.min(100, Number(p.used_percent) || 0));
@@ -2159,7 +2235,12 @@ async function switchPage(name, force = false) {
   if (seq !== pageSeq) return;   // 期间又点了别的页，丢弃这次结果
   main.innerHTML = html;
   if (name === 'about') renderUpdate();
-  if (name === 'cookies') void loadVisibleAccountUsage();
+  if (name === 'cookies') {
+    main.querySelectorAll('[data-cookie-edit]').forEach(btn => {
+      btn.addEventListener('click', () => editCookieAcct(...JSON.parse(btn.dataset.cookieEdit)));
+    });
+    void loadVisibleAccountUsage();
+  }
 
   if (name === 'dashboard') {
     await loadChart('24h');
@@ -2304,6 +2385,29 @@ async function clearLogBuffer() {
 // 主动重新拉当前页的数据（「刷新」按钮、增删改之后回填）
 function refreshPage() { return switchPage(currentPage, true); }
 
+// 手机上列表表格按卡片显示（CSS table.cardable），每格前面要显示列名：
+// 把表头文字写进每个 td 的 data-label。表格内容会被重画、表头会被 i18n 翻译，
+// 所以盯着 #main 的变化重新标一遍（只写属性，不会再触发自己）。
+function labelTables(root) {
+  root.querySelectorAll('.table-scroll > table, .cookie-list > table').forEach(tbl => {
+    const heads = [...tbl.querySelectorAll('thead th')].map(th => th.textContent.trim());
+    if (!heads.length) return;
+    if (tbl.parentElement.classList.contains('table-scroll')) tbl.classList.add('cardable');
+    tbl.querySelectorAll('tbody tr').forEach(tr => {
+      [...tr.children].forEach((td, i) => {
+        if (td.hasAttribute('colspan')) return;
+        if (td.dataset.label !== heads[i]) td.dataset.label = heads[i] || '';
+      });
+    });
+  });
+}
+function watchTableLabels(main) {
+  // MutationObserver 回调本身就是批量的微任务；只观察 childList/characterData，
+  // 写 data-label 属性不会再触发。不用 rAF：后台标签页里 rAF 会暂停。
+  new MutationObserver(() => labelTables(main))
+    .observe(main, { childList: true, subtree: true, characterData: true });
+}
+
 // 侧栏图标（Material Symbols 风格的简化路径，内联避免外部依赖）
 const ICONS = {
   dashboard: '<path d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/>',
@@ -2383,6 +2487,7 @@ function renderShell() {
     </div>
   `;
   // 刷新后回到刷新前的那一页（hash 记的），不认识的值回概览
+  watchTableLabels(document.getElementById('main'));
   const initPage = decodeURIComponent(location.hash.slice(1));
   switchPage(Object.prototype.hasOwnProperty.call(pages, initPage) ? initPage : 'dashboard');
   loadSideStat();
@@ -2589,6 +2694,11 @@ function renderUpdate() {
 // I18N_EN 词典替换成英文；切回中文时从 ZH_ORIG 里恢复原文。渲染逻辑一行不用改，
 // 只在最外面套一层翻译。插值文案（带数字/名字的）不精确匹配、保持中文，属可接受。
 const I18N_EN = {
+  'Cookie 已失效（页面没有登录态），请重新导入': 'Cookie expired (page has no login state); re-import it',
+  'Cookie 已失效（跳转到登录页），请重新导入': 'Cookie expired (redirected to sign-in); re-import it',
+  '出口连接失败，请稍后重试': 'Proxy connection failed; retry later',
+  '无法读取官方用量，请检查登录态或出口后重试': 'Could not read official usage; check login state or proxy and retry',
+  '用量查询繁忙，请重试': 'Usage query busy; retry',
   '名称 *': 'Name *',
   '代理 URL *': 'Proxy URL *',
   '未知错误': 'Unknown error',
@@ -2808,6 +2918,7 @@ const I18N_EN = {
   '名称': 'Name',
   '代理 URL': 'Proxy URL',
   '最近错误': 'Last error',
+  '官方用量 / 重置时间': 'Official usage / reset',
   '操作': 'Actions',
   '已启用': 'Enabled',
   '已禁用': 'Disabled',

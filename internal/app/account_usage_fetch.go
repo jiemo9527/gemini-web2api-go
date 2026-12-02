@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -113,7 +115,7 @@ func accountUsageCached(ctx context.Context, a CookieAccount) AccountUsage {
 		}
 		cur.Status = "error"
 		// No raw transport errors: these may contain proxy passwords or cookie material.
-		cur.Error = "无法读取官方用量，请检查登录态或出口后重试"
+		cur.Error = accountUsageErrorText(err)
 		if ctx.Err() != nil {
 			// Client disconnect/timeout is this requester's problem, not shared state.
 			return cur
@@ -129,6 +131,20 @@ func accountUsageCached(ctx context.Context, a CookieAccount) AccountUsage {
 	e.value = u
 	e.mu.Unlock()
 	return u
+}
+
+// accountUsageErrorText 只给分类后的固定文案，不透出原始错误（可能含代理密码或 cookie）。
+func accountUsageErrorText(err error) string {
+	var pe *appPageStatusError
+	switch {
+	case errors.Is(err, errUsageNotSignedIn):
+		return "Cookie 已失效（页面没有登录态），请重新导入"
+	case errors.As(err, &pe) && strings.HasPrefix(pe.Location, "accounts.google.com"):
+		return "Cookie 已失效（跳转到登录页），请重新导入"
+	case isProxyError(err) || isMidStreamTransportErr(err):
+		return "出口连接失败，请稍后重试"
+	}
+	return "无法读取官方用量，请检查登录态或出口后重试"
 }
 
 func handleAccountUsage(w http.ResponseWriter, r *http.Request, a *CookieAccount) {

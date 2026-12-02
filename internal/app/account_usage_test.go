@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -72,5 +73,38 @@ func TestParseAccountUsageRelay(t *testing.T) {
 	want, _ := time.Parse(time.RFC3339Nano, "2026-12-02T07:33:52.814742Z")
 	if got.Pools[1].UsedPercent != 100 || got.Pools[1].ResetAt != want.Unix() {
 		t.Fatalf("five hourly: %+v", got.Pools[1])
+	}
+}
+
+// Workspace（Dasher）账号：/usage 页里 getUsageInfo 为 null + PERMISSION_DENIED，
+// canSeeUsageLimits=false。结构取自 2026-12-02 真实 Workspace 号页面（脱敏）。
+func TestParseAccountUsageWorkspaceIsUnsupported(t *testing.T) {
+	body := `<html><script>window.WIZ_global_data={"SNlM0e":"x"}</script>` + usageFixture(`[{"data":{"viewer":{"status":{"featureGates":{"canSeeUsageLimits":false,"canSeeEnterpriseBusinessUi":true},"accountAttributes":{"isDasherAccount":true,"isTier1ConsumerAccount":false}},"rpcs":{"id":"ViewerRpcs__viewer_rpcs_v1","getUsageInfo":null},"if_extra_usage_enabled":{"rpcs":{"getUsageInfo":null}}}},"errors":[{"message":"The caller does not have permission","path":["viewer","rpcs","getUsageInfo"]}],"path":[]}`, `]`) + `</html>`
+	u, err := parseAccountUsage([]byte(body))
+	if err != nil || u.Status != "unsupported" || !u.Workspace || len(u.Pools) != 0 {
+		t.Fatalf("workspace: %+v %v", u, err)
+	}
+	// gate 缺失时不能猜成 unsupported
+	noGate := usageFixture(`[{"data":{"viewer":{"rpcs":{"getUsageInfo":null}}}}]`)
+	if _, err := parseAccountUsage([]byte(noGate)); err == nil {
+		t.Fatal("missing gate must stay an error")
+	}
+}
+
+// 匿名页面（cookie 失效）：没有 Relay 用量块也没有 SNlM0e，要报「未登录」而不是「格式变了」。
+func TestParseAccountUsageAnonymousPage(t *testing.T) {
+	_, err := parseAccountUsage([]byte(`<html><a href="https://accounts.google.com/ServiceLogin">Sign in</a></html>`))
+	if !errors.Is(err, errUsageNotSignedIn) {
+		t.Fatalf("anonymous page: %v", err)
+	}
+	if got := accountUsageErrorText(err); !strings.Contains(got, "Cookie 已失效") {
+		t.Fatalf("error text: %q", got)
+	}
+	_, err = parseAccountUsage([]byte(`<html>"SNlM0e":"tok"</html>`))
+	if err == nil || errors.Is(err, errUsageNotSignedIn) {
+		t.Fatalf("signed-in page without usage must be a format error: %v", err)
+	}
+	if got := accountUsageErrorText(appPageError(302, "https://accounts.google.com/ServiceLogin?x=1", "SID=1; OSID=2")); !strings.Contains(got, "跳转到登录页") {
+		t.Fatalf("redirect text: %q", got)
 	}
 }

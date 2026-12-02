@@ -26,7 +26,14 @@ type AccountUsage struct {
 	FetchedAt        int64              `json:"fetched_at"`
 	CheckedAt        int64              `json:"checked_at"`
 	Error            string             `json:"error,omitempty"`
+	// Workspace（Dasher）账号：Google 不给 getUsageInfo（PERMISSION_DENIED 1007，
+	// canSeeUsageLimits=false），官方 /usage 页也会跳回 /app。Status 为 unsupported。
+	Workspace bool `json:"workspace,omitempty"`
 }
+
+// errUsageNotSignedIn：/usage 页面里既没有 Relay 用量数据也没有登录态 token，
+// 等于拿到的是匿名页面——cookie 已失效或缺登录项，跟「页面格式变了」分开报。
+var errUsageNotSignedIn = fmt.Errorf("usage page not signed in")
 
 // Gemini streams JSON in inert Relay preload script tags. Only decode JSON;
 // do not evaluate scripts or scrape translated date strings.
@@ -78,6 +85,9 @@ parsed:
 					FeatureGates struct {
 						CanSeeUsageLimits *bool `json:"canSeeUsageLimits"`
 					} `json:"featureGates"`
+					AccountAttributes struct {
+						IsDasherAccount bool `json:"isDasherAccount"`
+					} `json:"accountAttributes"`
 				} `json:"status"`
 				Rpcs struct {
 					Usage *struct {
@@ -96,6 +106,13 @@ parsed:
 	}
 	// Some captures end the first chunk before subsequent deferred chunks arrive.
 	text := chunks.String()
+	if strings.TrimSpace(text) == "" {
+		// 没有任何 Relay 用量块：登录页面一定带 SNlM0e，没有就是匿名页面（cookie 失效）。
+		if !bytes.Contains(body, []byte("SNlM0e")) {
+			return AccountUsage{}, errUsageNotSignedIn
+		}
+		return AccountUsage{}, fmt.Errorf("usage data unavailable or page format changed")
+	}
 	if !strings.HasSuffix(strings.TrimSpace(text), "]") {
 		text += "]"
 	}
@@ -105,9 +122,14 @@ parsed:
 	for _, f := range frames {
 		v := f.Data.Viewer
 		if v.Rpcs.Usage == nil {
+			// Workspace 账号：getUsageInfo 为 null（PERMISSION_DENIED），且明确 canSeeUsageLimits=false。
+			// 只有官方明说看不到才判 unsupported；gate 缺失仍当格式异常报错，不猜。
+			if g := v.Status.FeatureGates.CanSeeUsageLimits; g != nil && !*g {
+				return AccountUsage{Status: "unsupported", Pools: []AccountUsagePool{}, Workspace: v.Status.AccountAttributes.IsDasherAccount}, nil
+			}
 			continue
 		}
-		u := AccountUsage{Status: "ok", SubscriptionTier: v.Rpcs.Usage.SubscriptionTier, Pools: []AccountUsagePool{}}
+		u := AccountUsage{Status: "ok", SubscriptionTier: v.Rpcs.Usage.SubscriptionTier, Pools: []AccountUsagePool{}, Workspace: v.Status.AccountAttributes.IsDasherAccount}
 		for _, p := range v.Rpcs.Usage.Pools {
 			if p.PercentageUsed == nil {
 				return AccountUsage{}, fmt.Errorf("usage pool missing percentage")

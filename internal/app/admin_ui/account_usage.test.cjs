@@ -15,6 +15,8 @@ vm.runInContext(extract('renderAccountUsage'),context);
 const render = u=>context.renderAccountUsage(u);
 assert.match(render(null),/未查询/);
 assert.match(render({status:'unsupported',pools:[]}),/未提供/);
+const ws=render({status:'unsupported',workspace:true,pools:[]});assert.match(ws,/Workspace/);assert.match(ws,/官方不提供用量/);
+assert.match(render({status:'error',error:'Cookie 已失效（页面没有登录态），请重新导入',pools:[]}),/Cookie 已失效/);
 const actual=render({status:'ok',fetched_at:1,pools:[{pool_type:'GXU_FIVE_HOURLY',used_percent:100,reset_at:1900000000},{pool_type:'GXU_WEEKLY',used_percent:8.483465,reset_at:1900500000}]});
 assert.match(actual,/五小时/);assert.match(actual,/每周/);assert.match(actual,/100%/);assert.match(actual,/8.5%/);assert.match(actual,/DATE:1900000000/);assert.match(actual,/meter/);assert.match(actual,/aria-label/);
 const stale=render({status:'error',error:'<img onerror="bad">',fetched_at:1,pools:[{pool_type:'GXU_WEEKLY',used_percent:20,reset_at:1}]});
