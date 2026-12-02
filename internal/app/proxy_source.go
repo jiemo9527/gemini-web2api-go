@@ -388,11 +388,12 @@ func maintainProxySources() {
 			continue
 		}
 		usable := countUsableAutoProxies(s.ID)
-		target, _ := s.poolTarget(now)
+		target, idle := s.poolTarget(now)
 		if usable >= target {
 			continue
 		}
-		urgent := usable < min(2, target) && now.Sub(time.Unix(s.LastFetch, 0)) >= proxySourceUrgentGap
+		// 空闲时没有请求在等，不提前补：只按提取间隔来，省提取次数
+		urgent := !idle && usable < min(2, target) && now.Sub(time.Unix(s.LastFetch, 0)) >= proxySourceUrgentGap
 		every := time.Duration(s.FetchInterval) * time.Second
 		if !schedDue(proxySourceNextFetch, s.ID, now, every) {
 			if !urgent {
@@ -403,7 +404,7 @@ func maintainProxySources() {
 			proxySourceNextFetch[s.ID] = now.Add(every)
 			proxySourceSchedMu.Unlock()
 		}
-		if _, err := fetchProxyBatch(s, target); err != nil {
+		if _, err := fetchProxyBatchMode(s, target, !idle); err != nil {
 			logf("[proxy] 提取源 #%d %s 提取失败: %v", s.ID, s.Name, err)
 		}
 	}
@@ -466,6 +467,12 @@ type RefillResult struct {
 // fetchProxyBatch 提取一批放进池子（不超过上限）。调用方持有 proxySourceMu。
 // 池子空着时最多连调 proxySourceUrgentCalls 次，直到至少进来一个。
 func fetchProxyBatch(s ProxySource, target int) (RefillResult, error) {
+	return fetchProxyBatchMode(s, target, true)
+}
+
+// fetchProxyBatchMode allowRescue=false（空闲）时池子空了也只提一次，验不过就等下一个提取间隔；
+// 忙时池子空了一轮最多连提 proxySourceUrgentCalls 次，尽快让请求有出口可用。
+func fetchProxyBatchMode(s ProxySource, target int, allowRescue bool) (RefillResult, error) {
 	res := RefillResult{}
 	usable := countUsableAutoProxies(s.ID)
 	res.Need = target - usable
@@ -473,7 +480,7 @@ func fetchProxyBatch(s ProxySource, target int) (RefillResult, error) {
 		return res, nil
 	}
 	maxCalls := 1
-	if usable == 0 {
+	if usable == 0 && allowRescue {
 		maxCalls = proxySourceUrgentCalls
 	}
 	existing := map[string]bool{}

@@ -480,3 +480,34 @@ func TestVerifyIsHandshakeOnly(t *testing.T) {
 		t.Fatalf("probe through working proxy should pass: %v", err)
 	}
 }
+
+// 空闲时池子空了：一轮只提一次，验不过不 10 秒后补提，等提取间隔。
+func TestIdleEmptyPoolFetchesOncePerInterval(t *testing.T) {
+	withProxySourceEnv(t, func(string) error { return errors.New("dead") })
+	srv, calls := fakeExtractAPI(t)
+	id, err := proxySourceCreate(ProxySource{Name: "e", APIURL: srv.URL + "/?num=1", BatchSize: 4,
+		FetchInterval: 60, MaxPool: 8, IdlePool: 2, IdleAfter: 600, SoftTTL: 240, HardTTL: 360, Verify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyDemandAt.Store(time.Now().Add(-20 * time.Minute).Unix())
+	maintainProxySources()
+	if *calls != 1 {
+		t.Fatalf("idle empty pool: want 1 extract call, got %d", *calls)
+	}
+	// 模拟 10 秒后再巡检（last_fetch 往前推），空闲时不该提前补提
+	_, _ = getDB().Exec(`UPDATE proxy_sources SET last_fetch=? WHERE id=?`, time.Now().Add(-15*time.Second).Unix(), id)
+	maintainProxySources()
+	if *calls != 1 {
+		t.Fatalf("idle: must wait for fetch interval, got %d calls", *calls)
+	}
+	// 忙时同样的情况：一轮连提 3 次，之后 10 秒可提前补
+	proxyDemandAt.Store(time.Now().Unix())
+	proxySourceSchedMu.Lock()
+	proxySourceNextFetch[id] = time.Now().Add(-time.Second)
+	proxySourceSchedMu.Unlock()
+	maintainProxySources()
+	if *calls != 1+proxySourceUrgentCalls {
+		t.Fatalf("busy empty pool: want %d calls, got %d", 1+proxySourceUrgentCalls, *calls)
+	}
+}
