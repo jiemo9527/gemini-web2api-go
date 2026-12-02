@@ -51,7 +51,7 @@ func TestPromptOverLimitErrors(t *testing.T) {
 	}
 	// 错误信息要说清为什么被拒，否则用户只会以为是我们坏了
 	noCookie := error(&PromptTooLongError{Bytes: len(prompt), Budget: 20000})
-	for _, want := range []string{"truncates", "latest message", "not tokens"} {
+	for _, want := range []string{"context length exceeded", "truncates", "latest message", "not tokens"} {
 		if !strings.Contains(noCookie.Error(), want) {
 			t.Errorf("错误信息缺少 %q: %v", want, noCookie)
 		}

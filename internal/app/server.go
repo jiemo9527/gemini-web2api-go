@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const Version = "4.33.1-jm.6"
+const Version = "4.33.1-jm.7"
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	body, _ := json.Marshal(data)
@@ -20,15 +20,25 @@ func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	w.Write(body)
 }
 
+// modelContextTokens 是 /v1/models 报给客户端的上下文长度（token）。
+//
+// 网关真正的上限按字节算：内联约 12.8 万字节，转附件后约 15 万字节
+// （contextFileReadableBytes），超了返回 context_length_exceeded。线上 agent 请求的
+// prompt_chars/prompt_tokens 约 3.3，15 万字节约合 4.5 万 token。报 64000 是因为
+// Hermes 要求至少 64K；客户端通常在上下文用到一半到八成时就会压缩，大多数请求落在
+// 上限以内，偶尔超出的那次会收到 context_length_exceeded 再压缩重试。
+const modelContextTokens = 64000
+
 func handleModels(w http.ResponseWriter, r *http.Request) {
 	var data []map[string]interface{}
 	for name, c := range availableModels() {
 		data = append(data, map[string]interface{}{
-			"id":          name,
-			"object":      "model",
-			"created":     1700000000,
-			"owned_by":    "google",
-			"description": c.Desc,
+			"id":             name,
+			"object":         "model",
+			"created":        1700000000,
+			"owned_by":       "google",
+			"description":    c.Desc,
+			"context_length": modelContextTokens,
 		})
 	}
 	writeJSON(w, 200, map[string]interface{}{"object": "list", "data": data})
@@ -329,10 +339,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	ka.Stop() // 之后的收尾回到单 goroutine 写；Started() 也要在保活停下后再看
 	if err != nil {
 		mde, downgraded := err.(*ModelDowngradedError)
-		status := 502
-		if downgraded {
-			status = 429
-		}
+		status := errorStatus(err)
 		recordRequest("chat.completions", modelName, prompt, "", res, status, err.Error(), stream)
 		if sse != nil && sse.Started() {
 			sse.Fail(err) // 已经开流，HTTP 状态码改不了了
@@ -631,15 +638,15 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	ka.Stop()
 	if err != nil {
 		mde, downgraded := err.(*ModelDowngradedError)
-		status := 502
-		if downgraded {
-			status = 429
-		}
+		status := errorStatus(err)
 		recordRequest("responses", modelName, prompt, "", res, status, err.Error(), stream)
 		if stream {
 			errObj := map[string]string{"message": err.Error()}
 			if downgraded {
 				errObj["code"] = "model_downgraded"
+			}
+			if _, ok := err.(*PromptTooLongError); ok {
+				errObj["code"] = "context_length_exceeded"
 			}
 			writeEvent("response.failed", map[string]interface{}{
 				"type": "response.failed",

@@ -73,7 +73,14 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 	toolsInjected := false
 	mode, forced := parseToolChoice(toolChoice)
 	if len(tools) > 0 && mode != "none" {
-		var defs []map[string]interface{}
+		// 字段顺序固定为 name/description/parameters，序列化成紧凑 JSON：
+		// agentic 客户端几十个工具，缩进格式要多出约 20% 体积，模型读起来没有区别。
+		type toolDef struct {
+			Name        string      `json:"name"`
+			Description string      `json:"description"`
+			Parameters  interface{} `json:"parameters"`
+		}
+		var defs []toolDef
 		for _, tool := range tools {
 			fn := tool
 			if t, ok := tool["type"].(string); ok && t == "function" {
@@ -85,14 +92,12 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 			if forced != "" && name != forced {
 				continue // 指定了函数名，其余不进 prompt
 			}
-			defs = append(defs, map[string]interface{}{
-				"name":        name,
-				"description": getStr(fn, "description"),
-				"parameters":  fn["parameters"],
+			defs = append(defs, toolDef{
+				Name: name, Description: getStr(fn, "description"), Parameters: fn["parameters"],
 			})
 		}
 		if len(defs) > 0 {
-			defsJSON, _ := json.MarshalIndent(defs, "", "  ")
+			defsJSON, _ := json.Marshal(defs)
 			rule := "Only use tool_call blocks when needed."
 			switch {
 			case forced != "":
@@ -555,6 +560,21 @@ func parseToolChoice(tc interface{}) (string, string) {
 //
 // 真要撑住长上下文得走另一条路：把内容转成文件附件。但那需要登录态（匿名能上传、
 // 对话里引用会被服务端回 1100 拒绝），所以现在只能报错。
+// errorStatus 是失败请求写进请求记录的 HTTP 状态：超长是客户端请求问题（400），
+// 降级是额度问题（429），其余按上游故障记 502。
+func errorStatus(err error) int {
+	var ptl *PromptTooLongError
+	var mde *ModelDowngradedError
+	switch {
+	case errors.As(err, &ptl):
+		return 400
+	case errors.As(err, &mde):
+		return 429
+	default:
+		return 502
+	}
+}
+
 type PromptTooLongError struct {
 	Bytes, Budget int
 	HasCookie     bool // 有 cookie 却还超，说明附件那条路也没救回来
@@ -562,7 +582,9 @@ type PromptTooLongError struct {
 
 func (e *PromptTooLongError) Error() string {
 	base := fmt.Sprintf(
-		"prompt is %d bytes, over the %d-byte per-request limit of the Gemini web "+
+		// 开头固定用 "context length exceeded"：OpenAI 兼容客户端（含 Hermes）对 400
+		// 先按报错文字判断是否超长，只认这类标准措辞，才会压缩上下文后重试。
+		"context length exceeded: prompt is %d bytes, over the %d-byte per-request limit of the Gemini web "+
 			"protocol (the limit is on UTF-8 bytes, not tokens). The upstream silently "+
 			"truncates from the end, which would drop your latest message and produce an "+
 			"unrelated answer, so this request is rejected instead.",

@@ -259,7 +259,7 @@ func runVideoJobWith(j *videoJob, images []pendingUpload, pin int64, cont *ConvR
 		videoJobsMu.Unlock()
 	}
 	if err != nil {
-		recordRequest("videos", j.Model, j.Prompt, "", res, 502, err.Error(), false)
+		recordRequest("videos", j.Model, j.Prompt, "", res, errorStatus(err), err.Error(), false)
 		finishVideoJob(j, nil, "", err.Error())
 		return
 	}

@@ -28,6 +28,28 @@ import (
 // 紧接着就撞上**上下文总量**这堵墙。改善有限但真实，而且这段是我们可控的：
 // 超了明确报错，不像内联那样被上游静默截断。
 
+// contextFileReadableBytes 是转附件后仍保证模型读得全的 prompt 上限。
+//
+// 实测 157,833 字节处 3/3 读得到、163,371 处 0/3（见上）；取 15 万留余量。超过它
+// 就不上传：模型只读得到前半截，而最新那问在末尾，上传了也是答非所问。改报
+// context_length_exceeded，让客户端压缩后重试。
+const contextFileReadableBytes = 150000
+
+// promptOverReadableLimit 在 prompt 超过附件可读上限时返回错误，否则返回 nil。
+//
+// 只在 max_prompt_bytes 开着（>0）时生效：0 表示用户明确关掉了长度检查。
+// 匿名请求超过 max_prompt_bytes 本来就会被拒；这里管的是登录态下超过 15 万字节、
+// 连转附件也读不全的那段。
+func promptOverReadableLimit(prompt string) *PromptTooLongError {
+	budget := rtCfg().MaxPromptBytes
+	if budget <= 0 || len(prompt) <= contextFileReadableBytes || len(prompt) <= budget {
+		return nil
+	}
+	logf("[context] prompt %d 字节超过附件可读上限 %d，返回 context_length_exceeded",
+		len(prompt), contextFileReadableBytes)
+	return &PromptTooLongError{Bytes: len(prompt), Budget: contextFileReadableBytes, HasCookie: true}
+}
+
 // contextFileName 是历史附件在模型那边显示的文件名，指令里会引用它。
 const contextFileName = "message.txt"
 
@@ -83,6 +105,9 @@ func prepareContextFile(prompt, latest string, budget int, cookie string, authus
 	}
 	if cookie == "" {
 		return prompt, nil, false, nil // 匿名：引用会被回 1100，转了也没用
+	}
+	if ptl := promptOverReadableLimit(prompt); ptl != nil {
+		return prompt, nil, false, ptl
 	}
 	ref, err := uploadBytes(cookie, authuser, proxyURL, []byte(prompt), contextFileName)
 	if err != nil {

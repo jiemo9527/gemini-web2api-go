@@ -682,7 +682,8 @@ func classifyError(errStr string) string {
 		return "upstream_429"
 	case strings.Contains(errStr, "upstream HTTP"):
 		return "upstream_http_error"
-	case strings.Contains(errStr, "unknown model"), strings.Contains(errStr, "not supported"):
+	case strings.Contains(errStr, "unknown model"), strings.Contains(errStr, "not supported"),
+		strings.Contains(errStr, "context length exceeded"):
 		return "bad_request"
 	default:
 		// 连不上代理 / DNS / TLS 握手失败之类

@@ -504,9 +504,22 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		//（指令已在服务端首轮历史里）。
 		prompt, _ = messagesToPrompt(messages, tools, toolChoice)
 		logf("[conv] 新会话，首轮发 %d 字节（tools=%d）", len(prompt), len(tools))
+		// 首轮是全量内联，没有转附件这条路：超过单请求上限就会被上游从尾部截掉，
+		// 本地先拒。新会话还没占用任何会话状态，直接返回即可。
+		if budget := rtCfg().MaxPromptBytes; budget > 0 && len(prompt) > budget {
+			return "", nil, &StreamResult{}, &PromptTooLongError{Bytes: len(prompt), Budget: budget, HasCookie: true}
+		}
 	} else {
 		prompt = buildPrompt(messages[prefixLen:], nil, nil)
 		logf("[conv] 续接命中 turn=%d，只发 %d 字节（新增 %d 条消息，历史留服务端）", conv.turn, len(prompt), len(messages)-prefixLen)
+		// 续接增量同样不能超过单请求上限。本地拒绝时上游还没动，把刚取走的会话放回原键，
+		// 客户端压缩后重试仍能续接；放回的是原历史前缀，不会接到别的分支上。
+		if budget := rtCfg().MaxPromptBytes; budget > 0 && len(prompt) > budget {
+			if keys := convPrefixKeys(messages, scope, opt.normalizeToolIDs); prefixLen > 0 && prefixLen <= len(keys) {
+				convPut(keys[prefixLen-1], conv)
+			}
+			return "", nil, &StreamResult{}, &PromptTooLongError{Bytes: len(prompt), Budget: budget, HasCookie: true}
+		}
 	}
 
 	// strict_model 换号只对新会话做：续接的会话绑死在原来的号上，降级了只记冷却、

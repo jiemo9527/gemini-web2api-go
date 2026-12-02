@@ -510,6 +510,16 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
 	// strict_model 换号：被降级的号记冷却、本次排除，换下一个号重来。上限跟 XSRF 换号
 	// 一样是 maxCookieTries——连着几个号都降级，说明池子整体见底，不是撞上个别号。
+	// 超过附件可读上限的 prompt 无论内联还是转附件都送不全，在挑号、占出口、取 XSRF
+	// 之前就拒掉：既不占用账号和出口，也不会被前面的代理/账号错误抢先报成别的问题。
+	if ptl := promptOverReadableLimit(prompt); ptl != nil {
+		return &StreamResult{}, ptl
+	}
+	// 确定走匿名（不挑号）时没有转附件这条路，超过单请求上限同样提前拒绝。
+	if budget := rtCfg().MaxPromptBytes; budget > 0 && len(prompt) > budget &&
+		mc.PinAccountID == 0 && anonFirstEligible(mc, len(pending) > 0) {
+		return &StreamResult{}, &PromptTooLongError{Bytes: len(prompt), Budget: budget}
+	}
 	exclude := map[int64]bool{}
 	var res *StreamResult
 	var err error
