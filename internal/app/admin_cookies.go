@@ -144,6 +144,11 @@ func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
 		action = parts[1]
 	}
 
+	if action == "usage" {
+		handleAccountUsage(w, r, accountByID(id))
+		return
+	}
+
 	switch r.Method {
 	case http.MethodDelete:
 		if err := accountDelete(id); err != nil {

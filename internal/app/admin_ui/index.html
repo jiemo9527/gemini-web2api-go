@@ -359,6 +359,10 @@
   .modal-body { margin: 14px 0 18px; }
   .modal-err { color: var(--fail); font-size: 12.5px; margin-bottom: 10px; }
 
+  .account-usage { min-width:180px; font-size:12px; }
+  .account-usage-tier { margin-bottom:6px; }
+  .account-usage-pool { margin-bottom:6px; }
+  .account-usage meter { display:block; width:100%; height:10px; }
   /* 导入 Cookie 时粘贴框下面的识别预览 */
   .ck-extra { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
   .field label .req { color: var(--fail); }
@@ -776,17 +780,18 @@ const pages = {
             （Chrome 新版本的设备绑定会话续不了）。
           </div>
         </details>
+        <p class="hint">${LANG === 'en' ? 'Click Usage to query official Gemini limits. 5-minute cache; expires at window reset. Times use your browser timezone. No background polling.' : '点「用量」读取 Gemini 官方额度，缓存 5 分钟，窗口重置时提前失效。页面只自动读取缓存；时间按浏览器本地时区显示，不在后台轮询。'}</p>
         <div class="table-scroll">
           <table>
             <colgroup>
               <col style="width:48px"><col style="width:160px"><col style="width:80px">
               <col style="width:150px"><col style="width:92px"><col style="width:64px">
-              <col style="width:150px"><col><col style="width:150px">
+              <col style="width:150px"><col style="width:200px"><col><col style="width:150px">
             </colgroup>
             <thead><tr>
               <th class="nw">ID</th><th class="nw">标签</th><th class="nw">状态</th>
               <th class="nw">关键 Cookie</th><th class="nw">SAPISID</th><th class="nw">失败</th>
-              <th class="nw">最近成功</th><th>最近错误</th><th class="nw">操作</th>
+              <th class="nw">最近成功</th><th class="nw">${LANG === 'en' ? 'Official usage / reset' : '官方用量 / 重置时间'}</th><th>最近错误</th><th class="nw">操作</th>
             </tr></thead>
             <tbody>${items.map(a => `
               <tr class="${a.health === 'dead' ? 'row-dead' : ''}">
@@ -806,9 +811,11 @@ const pages = {
                 <td class="pre nw">${a.sapisid_tail ? '…' + escapeHtml(a.sapisid_tail) : '—'}</td>
                 <td class="num nw">${a.fail_count > 0 ? '<span class="badge fail">' + a.fail_count + '</span>' : 0}</td>
                 <td class="nw" style="font-size:12px;color:var(--muted)">${a.last_ok_at ? fmt.ts(a.last_ok_at) : '—'}</td>
+                <td id="account-usage-${a.id}" data-usage-account="${a.id}" class="account-usage" aria-live="polite">${renderAccountUsage(null)}</td>
                 <td class="pre truncate" title="${escapeHtml(t(a.last_error || ''))}">${escapeHtml(t(a.last_error) || '—')}</td>
                 <td class="nw">
                   <span class="actions">
+                    <button class="btn muted" onclick="loadAccountUsage(${a.id}, this)">${LANG === 'en' ? 'Usage' : '用量'}</button>
                     <button class="btn muted" onclick="checkCookieAcct(${a.id}, this)">检测</button>
                     <button class="btn muted" onclick="rotateCookieAcct(${a.id}, this)">保活</button>
                     <button class="btn muted" onclick="toggleCookieAcct(${a.id})">${a.status === 'enabled' ? '禁用' : '启用'}</button>
@@ -816,7 +823,7 @@ const pages = {
                     <button class="btn danger" onclick="delCookieAcct(${a.id})">删除</button>
                   </span>
                 </td>
-              </tr>`).join('') || '<tr><td colspan="9" class="empty">Cookie 池是空的。点「+ 导入 Cookie」加一个登录态账号。</td></tr>'}
+              </tr>`).join('') || '<tr><td colspan="10" class="empty">Cookie 池是空的。点「+ 导入 Cookie」加一个登录态账号。</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -1501,6 +1508,68 @@ async function testProxySource(id) {
 }
 // Cookie 池 ────────────────────────────────────────────────────────────────
 
+function renderAccountUsage(u) {
+  const en = LANG === 'en';
+  if (!u || u.status === 'not_fetched') return `<span class="hint">${en ? 'Not checked' : '未查询'}</span>`;
+  const pools = Array.isArray(u.pools) ? u.pools : [];
+  let out = '';
+  if (u.subscription_tier) {
+    // 只确认过 TIER1 在官方页面上显示为 Pro；其余等级照原值显示，不猜名字。
+    const tierName = { TIER1: 'Pro' }[u.subscription_tier];
+    const tierText = tierName ? `${tierName} (${u.subscription_tier})` : String(u.subscription_tier);
+    out += `<div class="account-usage-tier"><span class="badge muted" title="${en ? 'Subscription tier reported by Gemini' : 'Gemini 返回的套餐等级'}">${en ? 'Plan: ' : '套餐：'}${escapeHtml(tierText)}</span></div>`;
+  }
+  if (u.status === 'error') out += `<div class="badge warn" title="${escapeHtml(u.error || '')}">${en ? 'Fetch failed' : '获取失败'}${u.fetched_at ? (en ? ' · stale data' : ' · 旧数据') : ''}</div>`;
+  if (u.status === 'unsupported') out += `<span class="hint">${en ? 'Usage not provided for this account' : '此账号未提供官方用量'}</span>`;
+  out += pools.map(p => {
+    const name = p.pool_type === 'GXU_FIVE_HOURLY' ? (en ? '5-hour' : '五小时') : p.pool_type === 'GXU_WEEKLY' ? (en ? 'Weekly' : '每周') : String(p.pool_type || '');
+    const used = Math.max(0, Math.min(100, Number(p.used_percent) || 0));
+    const label = `${name} ${en ? 'used' : '已用'} ${Number(used.toFixed(1))}%`;
+    const expired = p.reset_at > 0 && p.reset_at * 1000 <= Date.now();
+    return `<div class="account-usage-pool"><div>${escapeHtml(label)}</div><meter min="0" max="100" value="${used}" aria-label="${escapeHtml(label)}"></meter><div class="hint" title="${escapeHtml(p.reset_time || '')}">${p.reset_at ? ((en ? 'Resets ' : '重置：') + escapeHtml(fmt.ts(p.reset_at)) + (expired ? (en ? ' · reset time reached, refresh' : ' · 已到重置时间，请刷新') : '')) : (en ? 'Reset time unavailable' : '未提供重置时间')}</div></div>`;
+  }).join('');
+  if (u.fetched_at) out += `<div class="hint">${en ? 'Updated ' : '更新：'}${escapeHtml(fmt.ts(u.fetched_at))}</div>`;
+  return out;
+}
+
+async function loadAccountUsage(id, btn, cachedOnly = false) {
+  const cell = document.getElementById('account-usage-' + id);
+  if (!cell || (cachedOnly && cell.dataset.usageManual)) return;
+  if (!cachedOnly) cell.dataset.usageManual = '1';
+  // 每次发起都记一个序号，只有最新那次的结果能写回单元格：
+  // 慢回来的缓存读取不能盖掉刚点「用量」查到的新结果。
+  const seq = (Number(cell.dataset.usageSeq) || 0) + 1;
+  cell.dataset.usageSeq = String(seq);
+  const latest = () => cell.isConnected && cell.dataset.usageSeq === String(seq);
+  if (btn) { btn.disabled = true; btn.textContent = LANG === 'en' ? 'Loading…' : '查询中…'; }
+  cell.setAttribute('aria-busy', 'true');
+  try {
+    const r = await fetch('api/cookies/' + id + '/usage', { method: cachedOnly ? 'GET' : 'POST', credentials: 'include', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+    const d = await r.json();
+    if (!r.ok) throw new Error('usage fetch failed');
+    // All upstream strings are escaped by renderAccountUsage; numeric attributes are clamped.
+    if (latest()) cell.innerHTML = renderAccountUsage(d);
+  } catch (_) {
+    if (latest()) cell.innerHTML = `<span class="badge warn">${LANG === 'en' ? 'Fetch failed · retry' : '获取失败，请重试'}</span>`;
+  } finally {
+    if (latest()) cell.removeAttribute('aria-busy');
+    if (btn) { btn.disabled = false; btn.textContent = LANG === 'en' ? 'Usage' : '用量'; }
+  }
+}
+
+async function loadVisibleAccountUsage() {
+  // 打开页面时只读服务端缓存（GET 不出网），显示之前点「用量」查到的结果；
+  // 真正去 Google 查询只在点按钮时发生。无轮询、无定时器。
+  const pending = [...document.querySelectorAll('[data-usage-account]')];
+  await Promise.all(Array.from({length: Math.min(2, pending.length)}, async () => {
+    while (pending.length && currentPage === 'cookies') {
+      const cell = pending.shift();
+      if (!cell.isConnected) continue;
+      await loadAccountUsage(Number(cell.dataset.usageAccount), null, true);
+    }
+  }));
+}
+
 // 导入预览里逐个打勾的关键项。req 只标 SAPISID：后端也只强制这一项（要用它算
 // SAPISIDHASH 授权头），其余缺了不一定不能用，标成必填会把能用的号挡在外面。
 const COOKIE_KEYS = [
@@ -2090,6 +2159,7 @@ async function switchPage(name, force = false) {
   if (seq !== pageSeq) return;   // 期间又点了别的页，丢弃这次结果
   main.innerHTML = html;
   if (name === 'about') renderUpdate();
+  if (name === 'cookies') void loadVisibleAccountUsage();
 
   if (name === 'dashboard') {
     await loadChart('24h');
