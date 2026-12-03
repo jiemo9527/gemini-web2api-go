@@ -282,6 +282,14 @@ func temporaryChatEligible() bool {
 	return rtCfg().TemporaryChat && !rtCfg().MultiTurn
 }
 
+// temporaryChatFor 在 temporaryChatEligible 之上再排除视频和音乐：这两种的产物下载链只在
+// hNvQHb 会话历史里，而临时对话的会话 hNvQHb 只回一个空壳（2026-12-03 Ultra 号，#102：
+// 视频开临时对话 3/3 取回失败、hNvQHb 约 266 字节无下载链，只去掉 inner[45] 那次取回 MP4；
+// 音乐同样失败）。生图不受影响，链接在生成响应里。不留会话改由取回后的自动删会话兜底。
+func temporaryChatFor(tool int) bool {
+	return temporaryChatEligible() && tool != toolVideo && tool != toolMusic
+}
+
 // availableModels 返回当前配置下值得暴露的模型。
 //
 // 没配 cookie 时排除要登录的模型：匿名请求它们会被静默降级成 3.5 Flash-Lite，
@@ -947,8 +955,9 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 	inner[41] = []interface{}{1}
 	// 临时对话（#34）：inner[45]=1 让这条不进账号的会话列表、不入训练。只在有登录
 	// cookie 时发——匿名本就不落账号，发了也没意义且没验过。multi_turn 开着时
-	// temporaryChatEligible 直接为假（两者冲突，见那里）。
-	if temporaryChatEligible() && cookieStr != "" {
+	// temporaryChatEligible 直接为假（两者冲突，见那里）。视频、音乐不发，见 temporaryChatFor。
+	tempChat := temporaryChatFor(mc.Tool) && cookieStr != ""
+	if tempChat {
 		inner[45] = 1
 	}
 	inner[53] = 0
@@ -973,8 +982,8 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 	}
 	// 带 49=40 时 inner[45] 临时对话不生效（2026-11-30 Ultra 号：49=40 成功 16 次，会话列表多出 16 条；
 	// 不带 49 的成功请求一条没留），自动删会话不能再以「临时对话开着」为由跳过。
-	tempChatHolds := temporaryChatEligible() && inner[49] != paidModelCompatibilityTool
-	// 视频还要在 inner[55] 指定画幅比例：[[16]]=16:9（抓包）。
+	tempChatHolds := tempChat && inner[49] != paidModelCompatibilityTool
+	// 视频还要在 inner[55] 指定画幅比例：[[16]]=16:9，[[17]]=9:16（抓包）。
 	if mc.Tool == toolVideo {
 		aspect := 16
 		if mc.VideoAspect == 17 {
@@ -1208,7 +1217,8 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 		}
 		// 媒体模型：生成的产物字节不在这条响应里，要用同一套 cookie / 出口再走一遍
 		// hNvQHb + 下载 host 取回。取不到就记 MediaErr，让上层报错而不是返回半成品。
-		if mc.Tool == toolImage || mc.Tool == toolMusic || mc.Tool == toolVideo {
+		// 生图被拒时没有图可取，跳过取回（否则白轮询 hNvQHb 十几秒），由 mediaReply 返回正文。
+		if (mc.Tool == toolImage && imageGenStarted(string(raw))) || mc.Tool == toolMusic || mc.Tool == toolVideo {
 			mime := "image/png"
 			switch mc.Tool {
 			case toolMusic:
@@ -1240,7 +1250,8 @@ func streamGenerateOnceAvoid(prompt, latest string, mc ModelConfig, pending []pe
 		// 临时对话（#34）生效时跳过：那条压根没进会话列表，删它是多发一次 RPC 删空气。
 		// 这正是临时对话比 create-then-delete 省的那一次出站请求。
 		//
-		// 开了临时对话却被 49=40 废掉时也删：用户要的是「不留会话」，没开 auto_delete 也照删。
+		// 开了临时对话却被 49=40 废掉、或因视频/音乐没发临时对话时也删：用户要的是「不留会话」，
+		// 没开 auto_delete 也照删。这里在取回产物之后，删了不影响下载。
 		if (rtCfg().AutoDeleteConversation || temporaryChatEligible()) && !tempChatHolds && cookieStr != "" && xsrfToken != "" {
 			if cid := extractConversationID(string(raw)); cid != "" {
 				go deleteConversation(cid, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
