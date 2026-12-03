@@ -341,7 +341,8 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	if tw != thinkingNormal {
 		inner[96] = 1
 	}
-	applyNoHangSlots(inner, mc.Mode, conv.isLogin)
+	applyNoHangSlots(inner, mc.Mode, conv.isLogin,
+		conv.isLogin && paidAccount(conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser), tw)
 
 	buildBody := func() (string, error) {
 		packet, err := marshalGenerationPacket(inner)
@@ -635,12 +636,16 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	}
 	text := extractResponseText(res.Raw)
 	var toolCalls []ToolCall
+	var dropped string
 	if len(tools) > 0 {
-		text, toolCalls = parseToolCalls(text)
+		text, toolCalls, dropped = parseToolCallsDiag(text)
 	}
 	// 文本模型被上游切去生图 / 音乐（#105）：产物附在正文后面，续接历史也按这份正文记。
 	if len(res.Artifacts) > 0 {
 		text = appendArtifactMarkdown(text, res.Artifacts)
+	}
+	if text == "" && len(toolCalls) == 0 && dropped != "" {
+		return "", nil, res, fmt.Errorf("upstream reply had only an unparseable tool_call block (%s; raw %d bytes)", dropped, len(res.Raw))
 	}
 	if text == "" && len(toolCalls) == 0 {
 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))

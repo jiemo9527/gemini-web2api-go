@@ -668,6 +668,10 @@ func classifyError(errStr string) string {
 	switch {
 	case errStr == "":
 		return ""
+	case strings.Contains(errStr, "unparseable tool_call"):
+		// 上游有内容，但模型写的工具调用 JSON 修过也解析不了。放在前面：括号里的 JSON
+		// 错误文本是任意的，别让它撞上后面的关键词。
+		return "bad_tool_output"
 	case strings.Contains(errStr, "(1061)"):
 		// 这个号（Workspace）用不了所请求的模型；不是上游瞬时拒绝，重试同号没用。
 		return "model_not_available"

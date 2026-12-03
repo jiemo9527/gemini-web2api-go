@@ -3,6 +3,7 @@ package app
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,6 +28,8 @@ var (
 	xsrfMu    sync.Mutex
 	xsrfCache = map[string]xsrfEntry{}
 )
+
+var errMissingXSRFToken = errors.New("no SNlM0e in page (cookie expired or not signed in)")
 
 type xsrfEntry struct {
 	token   string
@@ -108,24 +111,31 @@ func getXSRF(cookie string, authuser int, proxyURL string) (string, error) {
 	return e.token, nil
 }
 
-// getUploadTokens 取上传要用的 Push-ID / X-Client-Pctx，跟 XSRF token 同一份缓存。
+// getUploadTokens 取上传要用的 Push-ID / X-Client-Pctx，不要求页面里有 SNlM0e。
+// 缓存里有完整条目（带 XSRF）时直接用，省一次抓页面。
 func getUploadTokens(cookie string, authuser int, proxyURL string) (pushID, pctx string, err error) {
 	key := xsrfKey(cookie, authuser)
 
 	xsrfMu.Lock()
-	if e, ok := xsrfCache[key]; ok && time.Since(e.fetched) < xsrfTTL {
+	if e, ok := xsrfCache[key]; ok && e.pushID != "" && time.Since(e.fetched) < xsrfTTL {
 		xsrfMu.Unlock()
 		return e.pushID, e.pctx, nil
 	}
 	xsrfMu.Unlock()
 
-	e, err := fetchAppTokens(cookie, authuser, proxyURL)
+	e, err := fetchPageTokens(cookie, authuser, proxyURL)
 	if err != nil {
 		return "", "", err
 	}
-	xsrfMu.Lock()
-	xsrfCache[key] = e
-	xsrfMu.Unlock()
+	if e.pushID == "" {
+		return "", "", fmt.Errorf("no Push-ID in page (cannot upload files)")
+	}
+	// 没有 SNlM0e 的条目不进缓存，否则 getXSRF 会拿到空 token 当成功。
+	if e.token != "" {
+		xsrfMu.Lock()
+		xsrfCache[key] = e
+		xsrfMu.Unlock()
+	}
 	return e.pushID, e.pctx, nil
 }
 
@@ -202,8 +212,20 @@ func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) 
 	return body, nil
 }
 
-// fetchAppTokens 抓一次 /app 页面，把三个 token 一起抠出来。
+// fetchAppTokens 抓 /app 取三个 token；带 cookie 却没有 SNlM0e = cookie 已失效被当成匿名，报错。
 func fetchAppTokens(cookie string, authuser int, proxyURL string) (xsrfEntry, error) {
+	e, err := fetchPageTokens(cookie, authuser, proxyURL)
+	if err != nil {
+		return xsrfEntry{}, err
+	}
+	if e.token == "" && cookie != "" {
+		return xsrfEntry{}, errMissingXSRFToken
+	}
+	return e, nil
+}
+
+// fetchPageTokens 抓 /app 取 token，缺 SNlM0e 不报错（只取上传参数时用）。
+func fetchPageTokens(cookie string, authuser int, proxyURL string) (xsrfEntry, error) {
 	body, err := fetchAppPage(cookie, authuser, proxyURL)
 	if err != nil {
 		return xsrfEntry{}, err
@@ -211,9 +233,6 @@ func fetchAppTokens(cookie string, authuser int, proxyURL string) (xsrfEntry, er
 	e := xsrfEntry{fetched: time.Now()}
 	if m := snlm0eRe.FindSubmatch(body); m != nil {
 		e.token = string(m[1])
-	} else if cookie != "" {
-		// 带 cookie 却拿不到 token = cookie 已失效被当成匿名。匿名本就没这字段，不算错。
-		return xsrfEntry{}, fmt.Errorf("no SNlM0e in page (cookie expired or not signed in)")
 	}
 	if p := pushIDRe.FindSubmatch(body); p != nil {
 		e.pushID = string(p[1])

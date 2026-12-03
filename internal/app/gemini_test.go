@@ -473,6 +473,7 @@ func TestClassifyError(t *testing.T) {
 	for _, c := range []struct{ in, want string }{
 		{"", ""},
 		{"upstream returned no content frame (raw 381 bytes)", "upstream_rejected"},
+		{"upstream reply had only an unparseable tool_call block (tool_call body 21 bytes: invalid character 'x' at offset 13; raw 5000 bytes)", "bad_tool_output"},
 		{errGenerationProfileDenied.Error(), "model_not_available"},
 		{(&GenerationDeniedError{Requested: "4 Neon", AccountID: 8}).Error(), "model_not_available"},
 		{(&GenerationDeniedError{Requested: "4 Neon", Exhausted: true}).Error(), "model_not_available"},

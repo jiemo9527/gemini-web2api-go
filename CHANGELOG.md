@@ -2,6 +2,16 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 4.33.1-jm.11（fork）
+
+### 同步上游（至 `97e1fa0`，v4.33.1 后续提交）
+
+- **strict_model 额度重置冷却**：`strict_model` 降级时查询账号用量，额度用完的账号自动冷却至重置时间（`97e1fa0`）。fork 侧调整 `internal/app/tier.go` 的 `accountQuotaReset`，未绑定或绑定出口失效时改用 `keepaliveProxyURL()` 借用代理池出口（池空且未开 `fallback_direct` 则跳过，不走本机直连），代理层报错时标记出口故障。
+- **原生文件附件支持**：Chat / Responses / Gemini 接口支持原生文件附件上传，内联附件总量上限 50 MiB，`/v1` 与 `/v1beta` 请求体上限 80 MiB（#116）。
+- **付费号 Hydrogen 防挂与档位识别**：按账号查询档位（`jSf9Qc`），付费号的 Hydrogen / mode 6 非思考请求补 `inner[49]=40`（#118）。
+- **tool_call 围栏解析与面板分类**：按可解析闭合切分围栏、JSON 失败时尝试修复，坏工具调用围栏单列 `bad_tool_output` 并输出围栏长度与具体 JSON 错误（#97、#121）。
+- **浏览器扩展权限**：补充 `http://google.com/*` 权限，避免遗漏非 Secure 的 `SID`/`HSID`/`APISID`（#120）。
+
 ## 4.33.1-jm.10（fork）
 
 ### 修复：普通号「用量」查询失败

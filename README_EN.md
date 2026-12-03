@@ -244,6 +244,24 @@ Every OpenAI-compatible client (Cherry Studio / ChatBox / Open WebUI / dify / Cu
 
 There is also an unauthenticated health check at `GET /` returning `{"status":"ok","version":…,"models":[…]}`.
 
+### Native file attachments
+
+Chat Completions accepts `file`; Responses accepts `input_file`. Documents (including PDF, Word, Excel and PowerPoint), text/code, archives and audio are uploaded with their original bytes and filenames, without extraction, transcoding or embedding in the prompt. The gateway does not reject file extensions; whether a format can be analyzed is determined by Gemini. A signed-in account is required. Supply raw base64 or a base64 data URL. Optional `mime_type` is supported; otherwise the type is inferred from the filename and content. `file_id` / `file_url` are not supported.
+
+Local JSON limits: 10 attachments per request across all messages and types, 50 MiB total decoded attachment bytes, and 50 MiB per `file`. Existing `image_url` / `video_url` inputs retain their 12 MiB / 50 MiB per-item limits. These are gateway limits; Gemini account, format and context limits still apply. Chat also accepts `input_audio: {format: "wav" | "mp3", data: "<base64>"}`.
+
+Gemini-format `inlineData` accepts general file MIME types with an optional `displayName`; a filename is inferred from MIME when omitted. Remote `fileData` remains image/video only; use `inlineData` for other types. This project does not implement Google's Files API.
+
+```json
+{"model":"gemini-4-neon-thinking","messages":[{"role":"user","content":[
+  {"type":"text","text":"Read the attached source and template."},
+  {"type":"file","file":{"filename":"source.txt","file_data":"data:text/plain;base64,aGVsbG8="}},
+  {"type":"file","file":{"filename":"template.md","file_data":"data:text/markdown;base64,IyBUZW1wbGF0ZQ=="}}
+]}]}
+```
+
+Responses: `{"type":"input_file","filename":"source.txt","file_data":"data:text/plain;base64,aGVsbG8="}`.
+
 ## Gemini native API
 
 The same port also speaks the Google Gemini API format, for clients that only talk Google's wire format (Google's
@@ -458,7 +476,7 @@ Saving takes effect **immediately**, no restart. Values live in the database and
 | Full-size image download (`image_upscale`) | off by default. When on, generated images are fetched the way the web app's Download button does: upscaled 2× in each dimension on Ultra accounts, the original (not recompressed) file on other accounts. One extra request per image; falls back to the default image if it fails. See "Image & music" above. |
 | Anonymous-first (`anon_first`) | off by default. When on, requests that don't need a signed-in session (plain text, no thinking, no tool, no image) go out anonymously without consuming a cookie account, saving account quota; only 4 Hydrogen / 4 Neon / 4 Carbon / extended thinking / image gen / file upload etc. pick an account. When off, any request uses an account as long as the pool has one. |
 | Strict model check (`strict_model`) | off by default. When an account runs out of quota for a tier, upstream doesn't error — it silently switches to a weaker model and still returns 200. When on, if the model the server reports differs from the one requested, the downgraded answer is not treated as a success: the request retries on the next account, and if the whole pool is downgraded it returns `429 insufficient_quota` (`code: model_downgraded`, with `Retry-After`). For streaming this is decided before the first token is sent, so you never get half an answer followed by an error. Media models (image/music/video/canvas) are not checked. |
-| Downgrade cooldown (`strict_model_cooldown_min`) | Works with strict model check: how long a downgraded account rests for that model before being used again. Default 300 minutes (web usage is counted over a 5-hour window). 0 = do not remember, retry on every request. |
+| Downgrade cooldown (`strict_model_cooldown_min`) | Works with strict model check: how long a downgraded account rests for that model before being used again. Default 300 minutes (web usage is counted over a 5-hour window). On a downgrade the account usage is also checked once; if the 5-hour or weekly quota is actually used up, the cooldown runs until that quota resets instead. 0 = do not remember, retry on every request. |
 | Retry attempts / retry delay / upstream timeout | |
 | Retry after timeout (`retry_on_timeout`) | on by default. When off, a request that hits the upstream timeout without finishing fails right away instead of being resent up to the retry count: a resend usually times out again, so one request can otherwise wait up to "timeout × retry attempts", which reaches 10+ minutes with very long inputs or slow models such as Carbon. Other failures (empty response, failure reply, etc.) are still retried. |
 | Stream keepalive (`stream_keepalive_sec`) | 0 (off) by default. When a streaming request has written nothing to the client for this many seconds, send a keepalive so an nginx / Cloudflare / newapi layer in front doesn't answer 504 for an idle connection. 15 is a good value. The two OpenAI endpoints send an SSE comment line `: ping` (clients ignore it per the SSE spec); `/v1beta` sends an empty text chunk (Google's SDK does not accept comment lines). **Trade-off**: a keepalive has to open the stream (HTTP 200) first, so a later failure can only be reported inside the stream instead of as a 502/429 status, which affects clients that switch channels on status codes; requests that fail within seconds are unaffected. It does nothing for non-streaming requests; for those, raise the timeout of the layer in front. |
