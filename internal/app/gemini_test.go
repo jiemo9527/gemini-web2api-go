@@ -592,3 +592,73 @@ func TestDeltaTrackerAutoLinkRewriteNoTruncation(t *testing.T) {
 		t.Errorf("前缀失配应返回空并记录: got=%q diverged=%v", got, d.diverged)
 	}
 }
+
+func TestStripCiteMarkers(t *testing.T) {
+	in := "[cite_start]The left one is a red circle[cite: 1].\n| **Vision**[cite: 1] | `x`[cite: 2, 3] |[cite_end]\n```go\ns := \"[cite: 9]\"\n```"
+	want := "The left one is a red circle.\n| **Vision** | `x` |\n```go\ns := \"[cite: 9]\"\n```"
+	if got := cleanGeminiText(in); got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+}
+
+func TestStripCitesPreservesFencedCode(t *testing.T) {
+	in := "Start[cite: 1]\n~~~~text\n[cite: 2]\n```\n[cite: 3]\n~~~\n[cite: 4]\n~~~~\nEnd[cite_end]"
+	want := "Start\n~~~~text\n[cite: 2]\n```\n[cite: 3]\n~~~\n[cite: 4]\n~~~~\nEnd"
+	if got := cleanGeminiText(in); got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+}
+
+func TestStripCitesPreservesQuotedFencedCode(t *testing.T) {
+	for _, fence := range []string{"~~~", "```"} {
+		in := "> > " + fence + "text\n> > [cite: 1]\n> > " + fence + "\n> Outside[cite: 2]"
+		want := "> > " + fence + "text\n> > [cite: 1]\n> > " + fence + "\n> Outside"
+		if got := cleanGeminiText(in); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	for _, fence := range []string{"~~~", "```"} {
+		for _, quote := range []string{">	", "> 	", "> 	> "} {
+			prefix := quote + fence + "text\n" + quote + "[cite: 1]\n" + quote + fence + "\n"
+			if got := cleanGeminiText(prefix + quote + "Outside[cite: 2]"); got != prefix+quote+"Outside" {
+				t.Errorf("tab in quote prefix: got %q, want %q", got, prefix+quote+"Outside")
+			}
+		}
+	}
+	if got := cleanGeminiText("> ~~~\n> [cite: 1]\nOutside[cite: 2]"); got != "> ~~~\n> [cite: 1]\nOutside" {
+		t.Errorf("unclosed quoted fence must end with its quote, got %q", got)
+	}
+}
+
+func TestDeltaTrackerHoldsURLInPartialCite(t *testing.T) {
+	d := &deltaTracker{}
+	last := "A [cite: https://example.com] next sentence."
+	out := d.Push("A [cite: https://example.com") + d.Push(last)
+	if want := cleanGeminiText(last); out != want || d.diverged {
+		t.Fatalf("stream = %q, non-stream = %q, diverged = %v", out, want, d.diverged)
+	}
+}
+
+func TestDeltaTrackerHoldsWhitespaceBeforePartialCite(t *testing.T) {
+	for _, suffix := range []string{"", " more"} {
+		d := &deltaTracker{}
+		last := "A [cite: 1]" + suffix
+		out := d.Push("A [cite") + d.Push(last)
+		want := cleanGeminiText(last)
+		out += remainingOf(want, d.emitted)
+		if out != want || d.diverged {
+			t.Errorf("stream = %q, non-stream = %q, diverged = %v", out, want, d.diverged)
+		}
+	}
+}
+
+func TestDeltaTrackerHoldsPartialCite(t *testing.T) {
+	d := &deltaTracker{}
+	var out string
+	for _, f := range []string{"A red circle", "A red circle[", "A red circle[cite", "A red circle[cite: 1", "A red circle[cite: 1].", "A red circle[cite: 1]. Done"} {
+		out += d.Push(f)
+	}
+	if out != "A red circle. Done" || d.diverged {
+		t.Fatalf("got %q diverged=%v", out, d.diverged)
+	}
+}

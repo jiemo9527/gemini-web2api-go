@@ -3,6 +3,9 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -508,5 +511,68 @@ func TestCallGeminiConvAppendsUnrequestedMedia(t *testing.T) {
 		Models["gemini-3.5-flash-lite"], nil, nil, nil, nil)
 	if err != nil || !strings.Contains(text, "Here is your image.") || !strings.Contains(text, "![image](data:image/png;base64,cG5n)") {
 		t.Fatalf("应返回正文加图片，得到 text=%q err=%v", text, err)
+	}
+}
+
+func TestParseConvIDsCandidateInWrappedPayload(t *testing.T) {
+	raw := conversationTestRaw(t, "example answer")
+	cid, rid, rcid, _ := parseConvIDs(raw)
+	if cid != "c_test" || rid != "r_test" || rcid != "rc_test" {
+		t.Fatalf("got %q, %q, %q", cid, rid, rcid)
+	}
+}
+
+type conversationTestTransport func(*http.Request) (*http.Response, error)
+
+func (f conversationTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAnonymousContinuationOmitsCandidateID(t *testing.T) {
+	withProxySourceEnv(t, nil)
+	rtMu.Lock()
+	rtVal.RetryAttempts = 1
+	rtMu.Unlock()
+	const proxy = "http://127.0.0.1:1"
+	proxyID, err := proxyCreate("conversation test", proxy, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turns [][]string
+	raw := conversationTestRaw(t, "example answer")
+	transport := conversationTestTransport(func(r *http.Request) (*http.Response, error) {
+		if err := r.ParseForm(); err != nil {
+			return nil, err
+		}
+		var packet []string
+		var inner []json.RawMessage
+		var ids []string
+		if err := json.Unmarshal([]byte(r.Form.Get("f.req")), &packet); err != nil || len(packet) != 2 {
+			return nil, fmt.Errorf("bad generation packet: %v", err)
+		}
+		if err := json.Unmarshal([]byte(packet[1]), &inner); err != nil || len(inner) <= 2 {
+			return nil, fmt.Errorf("bad generation body: %v", err)
+		}
+		if err := json.Unmarshal(inner[2], &ids); err != nil || len(ids) < 3 {
+			return nil, fmt.Errorf("bad continuation metadata: %v", err)
+		}
+		turns = append(turns, ids[:3])
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw))}, nil
+	})
+	key := fmt.Sprintf("%s|%d", proxy, rtCfg().RequestTimeout)
+	old, hadOld := stdlibClientCache.Swap(key, &http.Client{Transport: transport})
+	t.Cleanup(func() {
+		if hadOld {
+			stdlibClientCache.Store(key, old)
+		} else {
+			stdlibClientCache.Delete(key)
+		}
+	})
+	conv := &convState{proxyID: proxyID, cookie: "session=example"}
+	for _, prompt := range []string{"first", "next"} {
+		if _, err := streamGenerateConv(prompt, Models["gemini-3.5-flash-lite"], conv, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(turns) != 2 || turns[1][0] != "c_test" || turns[1][1] != "r_test" || turns[1][2] != "" {
+		t.Fatalf("anonymous continuation must send cid and rid but no rcid; got %v", turns)
 	}
 }

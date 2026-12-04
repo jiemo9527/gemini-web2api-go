@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/google/uuid"
@@ -486,10 +487,17 @@ var (
 	trailingAutoLinkRe = regexp.MustCompile(`\[https?://[^\s\]]+\]\(https?://[^\s)]+\)$`)
 	trailingOpenLinkRe = regexp.MustCompile(`\[https?://[^\s\]]*(?:\]\([^)]*)?$`)
 	trailingBareURLRe  = regexp.MustCompile(`https?://[^\s)\]>` + "`" + `"'<]+$`)
+	// 帧尾半截的引用标记（[ / [cite / [cite: 1 …）：下一帧补全后会被 stripCiteMarkers 删掉，
+	// 先发出去就跟已发正文对不上前缀了。
+	trailingCiteRe = regexp.MustCompile(`\[(?:c(?:i(?:t(?:e(?:_[a-z]*|:[^\]\n]*)?)?)?)?)?$`)
 )
 
-// trimUnstableTrailingLink 去掉帧尾还没稳定的 URL / Markdown 自动链接片段（来自 #111）。
+// trimUnstableTrailingLink 去掉帧尾未稳定的 URL、Markdown 自动链接或引用标记。
 func trimUnstableTrailingLink(s string) string {
+	if loc := trailingCiteRe.FindStringIndex(s); loc != nil {
+		// 先扣住整个引用（其中也可能有 URL），及随后可能被清除的尾空白。
+		s = strings.TrimRightFunc(s[:loc[0]], unicode.IsSpace)
+	}
 	for _, re := range []*regexp.Regexp{trailingAutoLinkRe, trailingOpenLinkRe, trailingBareURLRe} {
 		if loc := re.FindStringIndex(s); loc != nil {
 			return s[:loc[0]]
@@ -1745,7 +1753,78 @@ var codeArtifactRe = regexp.MustCompile("(?s)```(?:python|javascript|text)\\?cod
 var codeMarkerRe = regexp.MustCompile("```(python|javascript|text)\\?code_(?:reference|stdout)&code_event_index=\\d+")
 
 func cleanGeminiText(text string) string {
-	return strings.TrimSpace(codeArtifactRe.ReplaceAllString(text, ""))
+	return strings.TrimSpace(stripCiteMarkers(codeArtifactRe.ReplaceAllString(text, "")))
+}
+
+// citeMarkerAnyRe 是 citeMarkerRe 去掉行首锚点的版本，在正文里逐处删。
+var citeMarkerAnyRe = regexp.MustCompile(`\[cite(?:_start|_end|:[^\]\n]*)\]`)
+
+// stripCiteMarkers 删掉正文里的引用标记 [cite_start] / [cite_end] / [cite: N]（#125）。
+// 网页端把它们渲染成来源角标或直接隐藏；读附件、读图的回答里常带，原样转发客户端看到的
+// 是裸标记。代码围栏里的不动（那是模型写的代码内容）。
+func stripCiteMarkers(text string) string {
+	if !strings.Contains(text, "[cite") {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	var fence byte
+	fenceLen, fenceQuoteDepth := 0, 0
+	for i, line := range lines {
+		l, quoteDepth, column, pending := line, 0, 0, 0
+		indent := 0
+		for {
+			indent = pending
+			n := 0
+			for n < len(l) && (l[n] == ' ' || l[n] == '	') {
+				if l[n] == '	' {
+					indent += 4 - (column+indent)%4
+				} else {
+					indent++
+				}
+				n++
+			}
+			l = l[n:]
+			if indent > 3 || !strings.HasPrefix(l, ">") {
+				break
+			}
+			quoteDepth++
+			column += indent + 1
+			l, pending = l[1:], 0
+			if strings.HasPrefix(l, "	") {
+				// 引用标记只消耗一个分隔列，Tab 至下一制表位的剩余列仍算缩进。
+				pending = 3 - column%4
+				l = l[1:]
+				column++
+			} else if strings.HasPrefix(l, " ") {
+				l = l[1:]
+				column++
+			}
+		}
+		if fence != 0 && quoteDepth < fenceQuoteDepth {
+			fence = 0 // 围栏不能跨出所在的引用块。
+		}
+		if fence != 0 && quoteDepth > fenceQuoteDepth {
+			continue // 多出来的 > 是围栏内的字面代码，不是结束围栏。
+		}
+		if indent <= 3 && len(l) >= 3 && (l[0] == '`' || l[0] == '~') {
+			marker, n := l[0], 1
+			for n < len(l) && l[n] == marker {
+				n++
+			}
+			if fence == 0 && n >= 3 && (marker == '~' || !strings.ContainsRune(l[n:], '`')) {
+				fence, fenceLen, fenceQuoteDepth = marker, n, quoteDepth
+				continue
+			}
+			if marker == fence && n >= fenceLen && strings.TrimSpace(l[n:]) == "" {
+				fence = 0
+				continue
+			}
+		}
+		if fence == 0 {
+			lines[i] = citeMarkerAnyRe.ReplaceAllString(line, "")
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func truncate(s string, n int) string {
