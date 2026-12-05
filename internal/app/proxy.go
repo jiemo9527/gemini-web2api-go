@@ -440,7 +440,8 @@ func proxyCreate(name, url string, weight int) (int64, error) {
 }
 
 // validateProxyURL 校验代理 URL 协议。
-// 支持 http / https / socks5 / socks5h。
+// 支持 http / https / socks5 / socks5h，以及走 xray 内核的分享链接
+// vmess / vless / trojan / ss / hysteria2（见 xray_proxy.go，会完整编译一遍配置）。
 //
 // scheme 按大小写不敏感比：URL 的 scheme 本来就不区分大小写，url.Parse 会统一转小写，
 // 所以 HTTP:// 在 4.0.0 那条不做校验的静态代理路径上是能正常工作的。校验若大小写
@@ -452,7 +453,10 @@ func validateProxyURL(s string) error {
 			return nil
 		}
 	}
-	return errors.New("代理 URL 必须以 http:// / https:// / socks5:// / socks5h:// 开头")
+	if isXrayProxy(s) {
+		return validateXrayLink(s)
+	}
+	return errors.New("代理 URL 必须以 http:// / https:// / socks5:// / socks5h:// 开头，或是 vmess:// / vless:// / trojan:// / ss:// / hysteria2:// 分享链接")
 }
 
 func proxyUpdate(id int64, name, url string, enabled *bool, weight *int) error {
@@ -463,7 +467,12 @@ func proxyUpdate(id int64, name, url string, enabled *bool, weight *int) error {
 		parts = append(parts, "name=?")
 		args = append(args, name)
 	}
+	var oldURL string
 	if url != "" {
+		if err := validateProxyURL(url); err != nil {
+			return err
+		}
+		oldURL = proxyURLByID(id)
 		parts = append(parts, "url=?")
 		args = append(args, url)
 	}
@@ -487,6 +496,9 @@ func proxyUpdate(id int64, name, url string, enabled *bool, weight *int) error {
 	_, err := getDB().Exec(q, args...)
 	if err == nil {
 		loadProxies()
+		if oldURL != "" && oldURL != url {
+			dropProxyRuntime(0, oldURL) // 旧出口的连接池 / xray 实例
+		}
 	}
 	return err
 }

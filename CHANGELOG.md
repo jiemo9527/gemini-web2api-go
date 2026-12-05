@@ -2,6 +2,18 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 4.34.1-jm.2（fork）
+
+代理池支持 xray 内核出口：手工代理可以直接填 `vmess://` / `vless://` / `trojan://` / `ss://` / `hysteria2://`（`hy2://`）分享链接。
+
+- 实现（`internal/app/xray_proxy.go`）：每条链接在进程内起一个只有 outbound、不监听端口的 xray-core 实例（`github.com/xtls/xray-core v1.260327.0`），用 `core.Dial` 给 `http.Transport.DialContext` 提供连接，目标域名交给远端解析。支持 raw/tcp（含 http 伪装）、ws、httpupgrade、grpc、xhttp 传输，以及 tls、reality 安全层；vmess 只认 v2rayN 的 base64 JSON 格式。
+- 入池时会完整编译一次配置，链接写错直接返回 400，不会等到请求时才失败。xray 已在 2026-06-01 移除 `allowInsecure`，带 `allowInsecure=1` / `insecure=1` 的链接需要改用 `pcs=<证书 SHA256>`；带 plugin 的 ss 链接和端口跳跃写法的 hy2 链接不支持。
+- 错误分类不变：出口不通时在 TLS 握手前就失败，仍然归 `proxy_failed`（换出口重试，不记账号失败）。xray 连接本身不支持 deadline，这里用定时关闭补上，所以 15 秒建连上限对它同样有效。
+- 脱敏：日志、错误信息和面板列表里只显示 `协议://***@服务器:端口`，UUID、密码、公钥都不显示。改 URL 或删除代理时，会一起关闭对应的 xray 实例和连接池。`PATCH /admin/api/proxies/{id}` 修改 URL 时也会校验（以前不校验）。
+- 提取源保持只收 http/https/socks5：提取 API 返回分享链接时直接忽略。
+- 代价：linux 二进制从 18.4MB 增加到 42.7MB（`-s -w`）。xray 的弃用警告不再写到 stdout。
+- 实测：本地 vless/vless-ws/vmess/trojan/ss 端到端测试 400/400 通过；真实 Gemini 请求经 `https://` 代理和「vless-ws → https 代理」链路，各 5 次里分别成功 4 次和 3 次。失败的几次都是该 https 出口本身的 EOF / `bad record MAC`，被正确归为 `proxy_failed`。
+
 ## 4.34.1-jm.1（fork）
 
 同步上游 `v4.34.1`（`579d5d6`），修复引用标记漏出、`<Steps>` 裸标签和登录账号多轮续接缺少回复 ID。细节见下方 `## 4.34.1`。保留 fork 的代理提取源、出口选择和代理错误分类；本次没有数据库迁移。

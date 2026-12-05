@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -142,7 +143,18 @@ func getStdlibClient(proxyURL string) *http.Client {
 			return nil
 		},
 	}
-	if u, err := url.Parse(proxyURL); err == nil {
+	if isXrayProxy(proxyURL) {
+		// vmess/vless/trojan/ss/hy2：不设 t.Proxy，直接经 xray 实例拨到目标（见 xray_proxy.go）。
+		link := proxyURL
+		t.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			c, err := dialXray(ctx, link, addr)
+			if err != nil {
+				return nil, err
+			}
+			_ = c.SetDeadline(time.Now().Add(2 * proxySetupTimeout))
+			return c, nil
+		}
+	} else if u, err := url.Parse(proxyURL); err == nil {
 		t.Proxy = http.ProxyURL(u)
 	}
 	c := &http.Client{

@@ -799,6 +799,9 @@ func normalizeProxyToken(tok, scheme string) string {
 		return ""
 	}
 	if i := strings.Index(tok, "://"); i > 0 {
+		if isXrayProxy(tok) {
+			return "" // 提取源只收 http/https/socks5（见 xray_proxy.go 头注释）
+		}
 		u, err := url.Parse(tok)
 		if err != nil || u.Host == "" || validateProxyURL(tok) != nil || !reProxyHostPort.MatchString(u.Host) {
 			return ""
@@ -857,6 +860,9 @@ func proxyHostPort(raw string) string {
 
 // maskProxyURL 日志里不打印代理密码。
 func maskProxyURL(raw string) string {
+	if isXrayProxy(raw) {
+		return maskXrayLink(raw)
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.User == nil {
 		return raw
@@ -932,6 +938,9 @@ var dialProxyRaw = func(ctx context.Context, d *net.Dialer, addr string) (net.Co
 // dialThroughProxy 经代理建一条到 target 的隧道（http/https 代理用 CONNECT，socks5 用 SOCKS5）。
 // 代理拒绝时返回带状态码和正文的错误（如 611 白名单不存在）。
 func dialThroughProxy(ctx context.Context, proxyURL, target string) (net.Conn, error) {
+	if isXrayProxy(proxyURL) {
+		return dialXray(ctx, proxyURL, target)
+	}
 	pu, err := url.Parse(proxyURL)
 	if err != nil {
 		return nil, err
@@ -1031,6 +1040,9 @@ func dropProxyRuntime(id int64, proxyURL string) {
 	}
 	if proxyURL == "" {
 		return
+	}
+	if isXrayProxy(proxyURL) {
+		defer dropXrayInstance(proxyURL)
 	}
 	prefix := proxyURL + "|"
 	stdlibClientCache.Range(func(k, v interface{}) bool {

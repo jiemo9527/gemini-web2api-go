@@ -1388,7 +1388,7 @@ async function addProxy() {
       { name: 'name', label: '名称', placeholder: 'vps-uk-1', required: true,
         hint: '随便起，admin 面板里用来区分' },
       { name: 'url', label: '代理 URL', placeholder: 'http://user:pass@1.2.3.4:8080', required: true,
-        hint: '支持 http:// / https:// / socks5:// 协议' },
+        hint: '支持 http:// / https:// / socks5:// 协议，以及 vmess:// / vless:// / trojan:// / ss:// / hysteria2:// 分享链接（xray 内核）' },
     ],
   });
   if (!data) return;
@@ -1430,7 +1430,14 @@ function maskSecretURL(u) {
   return String(u || '').replace(/([?&](?:pass(?:word)?|pwd|key|token|secret|sign|apikey)=)[^&]*/gi, '$1***');
 }
 function maskProxyAuth(u) {
-  return String(u || '').replace(/(:\/\/[^:/@]+:)[^@]*@/, '$1***@');
+  const s = String(u || '');
+  // xray 分享链接：UUID / 密码 / 公钥都在链接里，只留协议和服务器地址
+  const x = s.match(/^(vmess|vless|trojan|ss|hysteria2|hy2):\/\//i);
+  if (x) {
+    const m = s.match(/@(\[[^\]]+\]|[^:/?#@]+):(\d+)/);
+    return x[1].toLowerCase() + '://***' + (m ? '@' + m[1] + ':' + m[2] : '');
+  }
+  return s.replace(/(:\/\/[^:/@]+:)[^@]*@/, '$1***@');
 }
 // 弹窗 desc 按 HTML 插入：外部文本（提取 API 的报错、代理地址）先转义再换行。
 function escLines(lines) {
@@ -3034,7 +3041,7 @@ const I18N_EN = {
   '添加代理': 'Add proxy',
   '一个代理 = 一个独立 IP slot，享有独立的并发/RPM/RPH 配额。': 'One proxy = one independent IP slot with its own concurrency / RPM / RPH quota.',
   '随便起，admin 面板里用来区分': 'Any name, just to tell them apart in the admin panel',
-  '支持 http:// / https:// / socks5:// 协议': 'Supports http:// / https:// / socks5:// protocols',
+  '支持 http:// / https:// / socks5:// 协议，以及 vmess:// / vless:// / trojan:// / ss:// / hysteria2:// 分享链接（xray 内核）': 'Supports http:// / https:// / socks5://, plus vmess:// / vless:// / trojan:// / ss:// / hysteria2:// share links (xray core)',
   '删除代理': 'Delete proxy',
   '导入 Cookie': 'Import Cookie',
   '仅用于面板里区分账号，不参与请求。': 'Only used to tell accounts apart in the panel; not sent with requests.',
@@ -3262,6 +3269,7 @@ const I18N_PATTERNS = [
   [/^非法状态\s*(.*)$/, 'Invalid status $1'],
   [/^cookie 解析失败[：:]\s*(.*)$/, (m, p1) => `Failed to parse cookie: ${t(p1)}`],
   [/^cookie 里没有 SAPISID，多半没复制全[（(](.*?)[）)]$/, (m, p1) => `Missing SAPISID in cookie, likely incomplete (${t(p1)})`],
+  [/^代理 URL 必须以\s*(.*?)\s*开头，或是\s*(.*?)\s*分享链接$/, 'Proxy URL must start with $1, or be a $2 share link'],
   [/^代理 URL 必须以\s*(.*)\s*开头$/, 'Proxy URL must start with $1'],
   [/^代理\s*#(\d+)$/, 'Proxy #$1'],
   [/^测试请求失败[：:]\s*(.*)$/, 'Test request failed: $1'],
