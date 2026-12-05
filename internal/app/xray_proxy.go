@@ -630,6 +630,47 @@ func dialXray(ctx context.Context, link, target string) (net.Conn, error) {
 	return newDeadlineConn(c), nil
 }
 
+// dialXrayCheck owns an isolated instance: cancellation stops actual outbound dialing,
+// and Close tears it down. It must never populate the generation instance cache.
+func dialXrayCheck(ctx context.Context, link, target string) (net.Conn, error) {
+	cfg, err := buildXrayConfig(link)
+	if err != nil {
+		return nil, err
+	}
+	inst, err := core.NewWithContext(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err = inst.Start(); err != nil {
+		_ = inst.Close()
+		return nil, err
+	}
+	dest, err := xnet.ParseDestination("tcp:" + target)
+	if err != nil {
+		_ = inst.Close()
+		return nil, err
+	}
+	c, err := core.Dial(ctx, inst, dest)
+	if err != nil {
+		_ = inst.Close()
+		return nil, err
+	}
+	wrapped := &xrayCheckConn{Conn: newDeadlineConn(c), instance: inst}
+	context.AfterFunc(ctx, func() { _ = wrapped.Close() })
+	return wrapped, nil
+}
+
+type xrayCheckConn struct {
+	net.Conn
+	instance *core.Instance
+	once     sync.Once
+}
+
+func (c *xrayCheckConn) Close() error {
+	c.once.Do(func() { _ = c.Conn.Close(); _ = c.instance.Close() })
+	return nil
+}
+
 // deadlineConn 给不支持 deadline 的连接补上 deadline：到点直接关连接，阻塞的读写随之返回。
 // 只够用在「建连阶段设上限、交付后撤掉」这种用法上，到期后连接不可再用。
 type deadlineConn struct {

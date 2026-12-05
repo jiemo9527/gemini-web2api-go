@@ -449,6 +449,7 @@
     table.cardable td { display: block; position: relative; padding: 7px 0 7px 96px; min-height: 32px;
                         border-bottom: 1px dashed var(--outline-soft);
                         white-space: normal; overflow: visible; max-width: none; text-overflow: clip; }
+    #proxyPool td.proxy-name, #proxyPool td[data-proxy-result] { overflow-wrap: anywhere; }
     table.cardable td:last-child { border-bottom: none; }
     table.cardable td::before { content: attr(data-label); position: absolute; left: 0; top: 8px; width: 88px;
                                 color: var(--muted); font-size: 12px; line-height: 1.4;
@@ -779,9 +780,12 @@ const pages = {
           </table>
         </div>
       </div>
-      <div class="panel page-fill" style="height:auto; min-height:320px">
+      <div id="proxyPool" class="panel page-fill" style="height:auto; min-height:320px">
         <h2>代理池
-          <span class="controls"><button class="btn" onclick="addProxy()">+ 添加代理</button></span>
+          <span class="controls">
+            <button class="btn" onclick="addProxy()">+ 添加代理</button>
+            <button class="btn" onclick="importProxies()">批量追加</button>
+          </span>
         </h2>
         <details class="note">
           <summary>每个代理是一个独立 IP slot</summary>
@@ -795,34 +799,44 @@ const pages = {
             实测单个出口打 80-180 次就会被 Google 拦，所以扩容只能靠加出口。
           </div>
         </details>
+        <section id="proxyImportResult" class="hint" style="margin-bottom:12px" aria-label="批量追加结果" aria-live="polite" hidden></section>
+        <div class="controls" style="margin-bottom:8px">
+          <label><input id="proxySelectAll" type="checkbox" onchange="selectAllProxies(this.checked)"> <span>全选可见代理</span></label>
+          <button id="proxyCheckSelected" class="btn muted" onclick="checkSelectedProxies()">测选中</button>
+          <button id="proxyCheckAll" class="btn muted" onclick="checkAllProxies()">测全部</button>
+          <span id="proxyCheckProgress" class="hint" role="status"></span>
+        </div>
+        <p class="hint">测活仅做隧道连接和 TLS 握手，单节点限时 10 秒，包含显式选中的禁用节点。</p>
         <div class="table-scroll">
           <table>
             <colgroup>
-              <col style="width:56px"><col style="width:180px"><col>
+              <col style="width:76px"><col style="width:180px"><col>
               <col style="width:88px"><col style="width:160px"><col style="width:64px"><col style="width:180px">
-              <col style="width:200px">
+              <col style="width:180px"><col style="width:240px">
             </colgroup>
             <thead><tr>
               <th class="nw">ID</th><th class="nw">名称</th><th>代理 URL</th><th class="nw">状态</th>
-              <th class="nw">来源 / 到期</th><th class="nw">失败</th><th class="nw">最近错误</th><th class="nw">操作</th>
+              <th class="nw">来源 / 到期</th><th class="nw">失败</th><th class="nw">最近错误</th><th class="nw">测活结果</th><th class="nw">操作</th>
             </tr></thead>
             <tbody>${(data.items || []).map(p => `
               <tr>
-                <td class="num nw">${p.id}</td>
-                <td class="truncate" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</td>
+                <td class="num nw"><label><input type="checkbox" aria-label="${t('选择代理')} #${p.id}" data-proxy-select="${p.id}" onchange="selectProxy(${p.id}, this.checked)"> ${p.id}</label></td>
+                <td class="proxy-name truncate" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</td>
                 <td class="pre truncate" title="${escapeHtml(maskProxyAuth(p.url))}">${escapeHtml(maskProxyAuth(p.url))}</td>
                 <td class="nw">${p.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}</td>
                 <td class="nw">${p.source_id ? '<span class="badge muted" title="' + escapeHtml(srcName[p.source_id] || '') + '">' + t('自动') + ' #' + p.source_id + '</span> ' + (p.soft_expires_at && p.soft_expires_at <= Date.now() / 1000 ? '<span class="badge muted">' + t('退役中') + '</span> ' : '') + (p.expires_at ? fmtLeftTs(p.expires_at) : '') : '<span class="muted">' + t('手工') + '</span>'}</td>
                 <td class="num nw">${p.fail_count > 0 ? '<span class="badge fail">' + p.fail_count + '</span>' : p.fail_count}</td>
                 <td class="pre truncate" title="${escapeHtml(t(p.last_error || ''))}">${escapeHtml(t(p.last_error) || '—')}</td>
+                <td data-proxy-result="${p.id}">—</td>
                 <td class="nw">
                   <span class="actions">
+                    <button class="btn muted" data-proxy-check onclick="checkProxies([${p.id}])">测活</button>
                     <button class="btn muted" onclick="toggleProxy(${p.id})">${p.enabled ? '禁用' : '启用'}</button>
                     <button class="btn muted" onclick="resetProxy(${p.id})">重置</button>
                     <button class="btn danger" onclick="delProxy(${p.id})">删除</button>
                   </span>
                 </td>
-              </tr>`).join('') || '<tr><td colspan="8" class="empty">还没有代理。点「+ 添加代理」加一个。</td></tr>'}
+              </tr>`).join('') || '<tr><td colspan="9" class="empty">还没有代理。点「+ 添加代理」加一个。</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -1424,13 +1438,307 @@ async function resetProxy(id) {
   await refreshPage();
 }
 
+// ─── 代理池批量操作 ────────────────────────────────────────────────────────
+let proxyImportResult = null;
+let proxyImportPending = false;
+const proxyImportMessages = new Set([
+  '代理链接过长',
+  '代理链接无效，请检查协议、端口及分享参数',
+  '代理地址无效',
+  '代理地址需要有效的 host:port',
+]);
+const proxySelection = new Set();
+const proxyCheckResults = new Map();
+let proxyCheckRun = null;
+const proxyCheckMessages = new Set([
+  '测活超时',
+  '测活已取消',
+  '隧道连接或 TLS 握手失败（不是 Cookie 错误）',
+]);
+
+// 保留 HTTP 状态，以区分节点消失、服务忙和普通握手失败。
+function postProxyAction(path, body, signal) {
+  return fetch(path, {
+    method: 'POST', credentials: 'include',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+    body, signal,
+  });
+}
+
+async function requestProxyImport(body) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => {
+      resolve({ timedOut: true, error: '追加请求超时，结果未确认。请刷新代理列表确认结果。' });
+      controller.abort();
+    }, 30_000);
+  });
+  async function request() {
+    const response = await postProxyAction('api/proxies/import', body, signal);
+    if (signal.aborted) return;
+    if (response.status === 401) return { unauthorized: true };
+    if (response.status === 400) return { error: '追加请求无效，请检查链接格式和批量限制' };
+    if (!response.ok) return { error: '追加请求失败' };
+    return { result: await response.json() };
+  }
+  try {
+    return await Promise.race([request(), timeout]);
+  } catch {
+    return { error: '代理操作遇到网络错误' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function importProxies() {
+  if (proxyImportPending) return;
+  await buildModal({
+    title: '批量追加',
+    desc: '每行粘贴一个代理链接，最多 200 个非空行，JSON 请求体最多 1 MiB（含 JSON 包装和转义）。只追加新代理，重复链接会跳过，保留原代理及其启停状态。仅导入单节点链接。',
+    bodyHTML: `<div class="field"><label for="proxyImportText">${t('待追加的代理链接')}</label>
+      <textarea id="proxyImportText" rows="9" spellcheck="false" autocomplete="off"></textarea></div>`,
+    submitText: '批量追加',
+    wide: true,
+    onSubmit: async overlay => {
+      if (proxyImportPending) return false;
+      const text = overlay.querySelector('textarea').value;
+      if (!text.trim()) return { error: '请至少输入一行代理链接' };
+      const body = JSON.stringify({ text });
+      if (new TextEncoder().encode(body).length > 1024 * 1024 ||
+          text.split(/\r\n|\n|\r/).filter(line => line.trim()).length > 200) {
+        return { error: '非空行不能超过 200 个，JSON 请求体不能超过 1 MiB' };
+      }
+
+      const submit = overlay.querySelector('[data-act=ok]');
+      submit.disabled = true;
+      proxyImportPending = true;
+      let outcome;
+      try {
+        outcome = await requestProxyImport(body);
+      } finally {
+        proxyImportPending = false;
+        submit.disabled = false;
+      }
+
+      const { unauthorized, timedOut, error, result } = outcome;
+      if (unauthorized) { renderLogin(); return true; }
+      if (error) {
+        if (timedOut && !overlay.isConnected) flash(error);
+        return { error };
+      }
+      if (!result || result.error || !Array.isArray(result.items) ||
+          ![result.added, result.skipped, result.failed].every(Number.isSafeInteger)) {
+        return { error: '追加请求失败' };
+      }
+      proxyImportResult = result;
+      const pool = currentProxyPool();
+      if (pool) {
+        renderProxyImportResult(pool);
+        // POST 已确认，列表刷新独立进行。
+        void Promise.resolve().then(() => refreshPage()).catch(() => {});
+      }
+      return true;
+    },
+  });
+}
+
+function currentProxyPool() {
+  return currentPage === 'proxies' ? document.getElementById('proxyPool') : null;
+}
+
+function renderProxyImportResult(pool) {
+  const panel = pool.querySelector('#proxyImportResult');
+  if (!proxyImportResult) { panel.hidden = true; return; }
+  const { added, skipped, failed, items } = proxyImportResult;
+  const statusLabels = new Map([['added', '已追加'], ['skipped', '已跳过'], ['failed', '失败']]);
+  const rows = items.map(item => {
+    const status = statusLabels.get(item?.status);
+    if (!status || !Number.isInteger(item.line)) return '';
+    const name = item.status === 'failed' ? '' : String(item.name || '')
+      .replace(/[a-z][a-z\d+.-]*:\/\/\S+/gi, '…')
+      .replace(/\S+@\S+|\b(?:custom|password)\s*=\s*\S+/gi, '…')
+      .replace(/\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b/g, '$1.x.x');
+    const detail = item.status === 'failed' && proxyImportMessages.has(item.error) ? t(item.error) : name;
+    return `<li>${t('输入行')} ${item.line} · ${t(status)}${detail ? ' · ' + escapeHtml(detail) : ''}</li>`;
+  }).join('');
+  panel.innerHTML = `<div class="body">
+    <strong>${t('批量追加结果')}</strong>
+    <div>${t('已追加')} ${fmt.num(added)} · ${t('已跳过')} ${fmt.num(skipped)} · ${t('失败')} ${fmt.num(failed)}</div>
+    <details><summary>${t('逐行结果')}</summary><ul style="max-height:16rem;overflow:auto;overflow-wrap:anywhere">${rows}</ul></details>
+  </div>`;
+  panel.hidden = false;
+}
+
+function visibleProxyIds(pool) {
+  return Array.from(pool.querySelectorAll('[data-proxy-select]'), box => Number(box.dataset.proxySelect));
+}
+
+function selectProxy(id, checked) {
+  if (checked) proxySelection.add(id);
+  else proxySelection.delete(id);
+  const pool = currentProxyPool();
+  if (pool) renderProxySelection(pool);
+}
+
+function selectAllProxies(checked) {
+  const pool = currentProxyPool();
+  if (!pool) return;
+  for (const id of visibleProxyIds(pool)) {
+    if (checked) proxySelection.add(id);
+    else proxySelection.delete(id);
+  }
+  renderProxySelection(pool);
+}
+
+function renderProxySelection(pool) {
+  const boxes = Array.from(pool.querySelectorAll('[data-proxy-select]'));
+  let selected = 0;
+  for (const box of boxes) {
+    const id = Number(box.dataset.proxySelect);
+    box.checked = proxySelection.has(id);
+    box.setAttribute('aria-label', `${t('选择代理')} #${id}`);
+    if (box.checked) selected++;
+  }
+  const running = Boolean(proxyCheckRun?.running);
+  const all = pool.querySelector('#proxySelectAll');
+  all.disabled = !boxes.length;
+  all.checked = boxes.length > 0 && selected === boxes.length;
+  all.indeterminate = selected > 0 && selected < boxes.length;
+  pool.querySelector('#proxyCheckSelected').disabled = running || !selected;
+  pool.querySelector('#proxyCheckAll').disabled = running || !boxes.length;
+  for (const button of pool.querySelectorAll('[data-proxy-check]')) button.disabled = running;
+}
+
+function renderProxyCheckResult(pool, id) {
+  const cell = pool.querySelector(`[data-proxy-result="${id}"]`);
+  if (!cell) return;
+  const result = proxyCheckResults.get(id);
+  cell.textContent = !result ? '—' : result.ok ? fmt.ms(result.latency) : t(result.message);
+}
+
+function renderProxyCheckProgress(pool) {
+  const run = proxyCheckRun;
+  const progress = pool.querySelector('#proxyCheckProgress');
+  if (!run) {
+    progress.textContent = '';
+    return;
+  }
+  const status = t(run.running ? '正在测活' : '测活完成');
+  const settled = run.done + run.canceled;
+  const failed = run.done - run.passed;
+  const canceled = run.canceled ? ` · ${t('已取消')} ${run.canceled}` : '';
+  progress.textContent = `${status} ${settled}/${run.total} · ${t('测活通过')} ${run.passed} · ${t('失败')} ${failed}${canceled}`;
+}
+
+function renderProxyPoolActions() {
+  const pool = currentProxyPool();
+  if (!pool) return;
+  renderProxyImportResult(pool);
+  renderProxySelection(pool);
+  renderProxyCheckProgress(pool);
+  for (const id of visibleProxyIds(pool)) renderProxyCheckResult(pool, id);
+}
+
+function checkSelectedProxies() {
+  const pool = currentProxyPool();
+  if (pool) return checkProxies(visibleProxyIds(pool).filter(id => proxySelection.has(id)));
+}
+
+function checkAllProxies() {
+  const pool = currentProxyPool();
+  if (pool) return checkProxies(visibleProxyIds(pool));
+}
+
+async function probeProxy(id) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer;
+  // 即使 fetch 或 json 没有响应取消，超时也能结束这次测活。
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => {
+      resolve({ message: '测活超时' });
+      controller.abort();
+    }, 15_000);
+  });
+  async function request() {
+    const response = await postProxyAction(`api/proxies/${id}/check`, undefined, signal);
+    if (signal.aborted) return { message: '测活超时' };
+    if (response.status === 404) return { message: '代理已不存在' };
+    if (response.status === 429) return { message: '测活服务忙（429）' };
+    if (response.status === 401) return { unauthorized: true, message: '测活请求失败' };
+    if (!response.ok) return { message: '测活请求失败' };
+    const result = await response.json();
+    if (result?.id === id) {
+      if (result.ok === true && Number.isFinite(result.latency_ms)) return { ok: true, latency: result.latency_ms };
+      if (result.ok === false) {
+        return { message: proxyCheckMessages.has(result.error) ? result.error : '隧道或 TLS 握手失败' };
+      }
+    }
+    return { message: '测活请求失败' };
+  }
+  try {
+    return await Promise.race([request(), timeout]);
+  } catch {
+    return { message: '代理操作遇到网络错误' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkProxies(ids) {
+  if (proxyCheckRun?.running || !ids.length || !currentProxyPool()) return;
+  const targets = [...new Set(ids)];
+  const run = proxyCheckRun = { running: true, unauthorized: false, total: targets.length, done: 0, passed: 0, canceled: 0 };
+  let next = 0;
+  for (const id of targets) proxyCheckResults.set(id, { message: '等待测活' });
+  const pool = currentProxyPool();
+  renderProxySelection(pool);
+  renderProxyCheckProgress(pool);
+  for (const id of targets) renderProxyCheckResult(pool, id);
+
+  async function worker() {
+    while (!run.unauthorized && next < targets.length) {
+      const id = targets[next++];
+      const result = await probeProxy(id);
+      proxyCheckResults.set(id, result);
+      run.done++;
+      if (result.ok) run.passed++;
+      if (result.unauthorized && !run.unauthorized) {
+        run.unauthorized = true;
+        const queued = targets.slice(next);
+        run.canceled = queued.length;
+        for (const id of queued) proxyCheckResults.set(id, { message: '测活已取消' });
+        renderLogin();
+      }
+      const visiblePool = currentProxyPool();
+      if (visiblePool) {
+        renderProxyCheckResult(visiblePool, id);
+        renderProxyCheckProgress(visiblePool);
+      }
+    }
+  }
+  try {
+    await Promise.all(Array.from({ length: Math.min(4, targets.length) }, worker));
+  } finally {
+    run.running = false;
+    const visiblePool = currentProxyPool();
+    if (visiblePool) {
+      renderProxySelection(visiblePool);
+      renderProxyCheckProgress(visiblePool);
+      for (const id of targets.slice(next)) renderProxyCheckResult(visiblePool, id);
+    }
+  }
+}
+
 // ─── API 提取源 ──────────────────────────────────────────────────────────
 // 提取链接里常带 password / key 之类的参数，列表里打码，编辑框里给原值。
 function maskSecretURL(u) {
   return String(u || '').replace(/([?&](?:pass(?:word)?|pwd|key|token|secret|sign|apikey)=)[^&]*/gi, '$1***');
 }
 function maskProxyAuth(u) {
-  const s = String(u || '');
+  const s = String(u || '').split('#', 1)[0];
   // xray 分享链接：UUID / 密码 / 公钥都在链接里，只留协议和服务器地址
   const x = s.match(/^(vmess|vless|trojan|ss|hysteria2|hy2):\/\//i);
   if (x) {
@@ -2230,19 +2538,22 @@ async function switchPage(name, force = false) {
 
   // 旧内容先留着，超过 200ms 还没好才显示占位——快的时候完全不闪
   const slow = setTimeout(() => {
-    if (seq === pageSeq) main.innerHTML = '<div class="empty">加载中…</div>';
+    if (seq === pageSeq && !(name === 'proxies' && currentProxyPool())) main.innerHTML = '<div class="empty">加载中…</div>';
   }, 200);
   let html;
   try {
     html = await pages[name]();
   } catch (e) {
     clearTimeout(slow);
-    if (seq === pageSeq) main.innerHTML = '<div class="empty">' + e.message + '</div>';
+    if (seq === pageSeq && name === 'proxies' && currentProxyPool()) {
+      flash('代理列表刷新失败，请手动刷新');
+    } else if (seq === pageSeq) main.textContent = e.message;
     return;
   }
   clearTimeout(slow);
   if (seq !== pageSeq) return;   // 期间又点了别的页，丢弃这次结果
   main.innerHTML = html;
+  if (name === 'proxies') renderProxyPoolActions();
   if (name === 'about') renderUpdate();
   if (name === 'cookies') {
     main.querySelectorAll('[data-cookie-edit]').forEach(btn => {
@@ -2928,6 +3239,44 @@ const I18N_EN = {
   '每个代理是一个独立 IP slot': 'Each proxy is an independent IP slot',
   '名称': 'Name',
   '代理 URL': 'Proxy URL',
+  '代理列表刷新失败，请手动刷新': 'Proxy list refresh failed. Refresh manually',
+  '批量追加': 'Batch append',
+  '批量追加结果': 'Batch append results',
+  '全选可见代理': 'Select all visible proxies',
+  '测选中': 'Check selected',
+  '测全部': 'Check all',
+  '测活仅做隧道连接和 TLS 握手，单节点限时 10 秒，包含显式选中的禁用节点。': 'Checks open a tunnel and perform a TLS handshake with a 10-second limit per proxy. Checks include disabled proxies when explicitly selected.',
+  '测活结果': 'Health check',
+  '选择代理': 'Select proxy',
+  '测活': 'Check',
+  '每行粘贴一个代理链接，最多 200 个非空行，JSON 请求体最多 1 MiB（含 JSON 包装和转义）。只追加新代理，重复链接会跳过，保留原代理及其启停状态。仅导入单节点链接。': 'Paste one proxy link per line, up to 200 non-empty lines. The JSON request body is limited to 1 MiB, including JSON escaping and structure. Duplicate links are skipped, and existing proxies keep their enabled or disabled settings. Use individual proxy links.',
+  '待追加的代理链接': 'Proxy links to append',
+  '请至少输入一行代理链接': 'Enter at least one proxy link',
+  '非空行不能超过 200 个，JSON 请求体不能超过 1 MiB': 'Limit is 200 non-empty lines and a 1 MiB JSON request body',
+  '追加请求无效，请检查链接格式和批量限制': 'Invalid append request. Check the link format and batch limits',
+  '追加请求失败': 'Append request failed',
+  '追加请求超时，结果未确认。请刷新代理列表确认结果。': 'The append request timed out. The result is unconfirmed. Refresh the proxy list to check.',
+  '代理链接过长': 'Proxy link is too long',
+  '代理链接无效，请检查协议、端口及分享参数': 'Invalid proxy link. Check the protocol, port, and share parameters',
+  '代理地址无效': 'Invalid proxy address',
+  '代理地址需要有效的 host:port': 'Proxy address requires a valid host:port',
+  '代理操作遇到网络错误': 'Network error during proxy operation',
+  '已追加': 'Added',
+  '已跳过': 'Skipped',
+  '输入行': 'Line',
+  '逐行结果': 'Per-line results',
+  '正在测活': 'Checking',
+  '测活完成': 'Checks complete',
+  '测活通过': 'Passed',
+  '已取消': 'Canceled',
+  '代理已不存在': 'Proxy is missing',
+  '测活服务忙（429）': 'Health check server busy (429)',
+  '测活请求失败': 'Health check request failed',
+  '隧道或 TLS 握手失败': 'Tunnel or TLS handshake failed',
+  '测活超时': 'Health check timed out',
+  '测活已取消': 'Health check canceled',
+  '隧道连接或 TLS 握手失败（不是 Cookie 错误）': 'Tunnel connection or TLS handshake failed (unrelated to cookies)',
+  '等待测活': 'Waiting to check',
   '最近错误': 'Last error',
   '官方用量 / 重置时间': 'Official usage / reset',
   '操作': 'Actions',
@@ -3478,6 +3827,7 @@ function toggleLang() {
   try { localStorage.setItem('lang', LANG); } catch (e) {}
   i18nApply();
   updateLangBtn();
+  if (currentPage === 'proxies') renderProxyPoolActions();
   if (currentPage === 'dashboard') {
     const range = document.getElementById('rangeSel')?.value || '24h';
     loadChart(range);

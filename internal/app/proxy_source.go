@@ -914,11 +914,25 @@ func verifyProxy(u string) error { return verifyProxyFn(u) }
 func verifyProxyReal(proxyURL string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), proxyVerifyTimeout)
 	defer cancel()
-	c, err := dialThroughProxy(ctx, proxyURL, proxyProbeTarget)
+	return verifyProxyContext(ctx, proxyURL)
+}
+
+func verifyProxyContext(ctx context.Context, proxyURL string) error {
+	var c net.Conn
+	var err error
+	if isXrayProxy(proxyURL) {
+		c, err = dialXrayCheck(ctx, proxyURL, proxyProbeTarget)
+	} else {
+		c, err = dialThroughProxy(ctx, proxyURL, proxyProbeTarget)
+	}
 	if err != nil {
 		return fmt.Errorf("验活失败: %v", err)
 	}
 	defer c.Close()
+	return verifyProxyTLS(ctx, c)
+}
+
+func verifyProxyTLS(ctx context.Context, c net.Conn) error {
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(dl)
 	}
@@ -969,10 +983,22 @@ func dialThroughProxy(ctx context.Context, proxyURL, target string) (net.Conn, e
 	default:
 		return nil, fmt.Errorf("不支持的代理协议 %s", pu.Scheme)
 	}
-	c, err := dialProxyRaw(ctx, d, pu.Host)
+	addr := pu.Host
+	if pu.Port() == "" {
+		port := "80"
+		if pu.Scheme == "https" {
+			port = "443"
+		}
+		addr = net.JoinHostPort(pu.Hostname(), port)
+	}
+	c, err := dialProxyRaw(ctx, d, addr)
 	if err != nil {
 		return nil, fmt.Errorf("连不上代理: %s", shortNetErr(err))
 	}
+	// CONNECT reads are plain net.Conn reads; context cancellation must also close the socket.
+	rawConn := c
+	stopCancel := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	defer stopCancel()
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(dl)
 	}

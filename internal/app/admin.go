@@ -390,6 +390,10 @@ func handleAdminProxies(w http.ResponseWriter, r *http.Request) {
 
 // /admin/api/proxies/{id}/{action} — PATCH update / DELETE delete / POST reset / POST toggle
 func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/admin/api/proxies/import" {
+		handleAdminProxyImport(w, r)
+		return
+	}
 	// /admin/api/proxies/123/(toggle|reset|update|delete)
 	rest := strings.TrimPrefix(r.URL.Path, "/admin/api/proxies/")
 	parts := strings.Split(rest, "/")
@@ -405,6 +409,10 @@ func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
 	action := ""
 	if len(parts) > 1 {
 		action = parts[1]
+	}
+	if action == "check" && len(parts) == 2 && id > 0 {
+		handleAdminProxyCheck(w, r, id)
+		return
 	}
 
 	switch r.Method {

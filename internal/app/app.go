@@ -34,6 +34,10 @@ func maskKey(k string) string {
 
 // Run 是进程入口，由根目录的 main.go 调用。
 func Run() {
+	if len(os.Args) == 2 && os.Args[1] == proxyCheckWorkerArg {
+		runProxyHealthWorker()
+		return
+	}
 	port := flag.Int("port", 0, "listening port (default: 8083 or config.json)")
 	configPath := flag.String("config", "", "path to config.json")
 	cookieFile := flag.String("cookie-file", "", "path to cookie file")
