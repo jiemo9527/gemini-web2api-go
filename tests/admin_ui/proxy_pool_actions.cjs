@@ -38,6 +38,7 @@ function fixture(respond, lang = 'zh', timers = { setTimeout, clearTimeout }) {
     },
   };
   const main = {
+    classList: { toggle() {} },
     set innerHTML(markup) {
       mount(Array.from(markup.matchAll(/data-proxy-select="(\d+)"/g), match => Number(match[1])));
     },
@@ -62,6 +63,21 @@ function fixture(respond, lang = 'zh', timers = { setTimeout, clearTimeout }) {
   vm.runInContext(script.slice(0, boot) + '\n;currentPage = "proxies";', context);
   return { context, requests, elements, rows, mount, run: code => vm.runInContext(code, context) };
 }
+
+test('exit IP and latency survive rerender, with a separate echo failure warning', async () => {
+  let echo = true;
+  const app = fixture(url => ({body: {id:1,ok:true,latency_ms:123,...(echo ? {exit_ip:'8.8.4.4'} : {exit_ip_error:'出口 IP 获取失败'})}}));
+  app.mount([1]);
+  await app.run('checkProxies([1])');
+  assert.match(app.rows.get(1).result.textContent,/123ms/);
+  assert.match(app.rows.get(1).result.textContent,/8\.8\.4\.4/);
+  app.mount([1]);app.run('renderProxyPoolActions()');
+  assert.match(app.rows.get(1).result.textContent,/8\.8\.4\.4/);
+  echo=false;await app.run('checkProxies([1])');
+  assert.match(app.rows.get(1).result.textContent,/123ms/);
+  assert.match(app.rows.get(1).result.textContent,/出口 IP 获取失败/);
+  assert.equal(app.run('proxyCheckRun.passed'),1);
+});
 
 function manualTimers() {
   const scheduled = new Map();
@@ -370,7 +386,7 @@ test('standard proxy URL cells strip the fragment from both the text and tooltip
     url: `${scheme}://user:fixture-auth@proxy.invalid:8080#https://u:fixture-remark@remark.invalid`,
   })) : [] } }));
   const markup = await app.run('pages.proxies()');
-  const cells = [...markup.matchAll(/<td class="pre truncate" title="([^"]*)">([^<]*)<\/td>/g)]
+  const cells = [...markup.matchAll(/<span class="pre proxy-url" title="([^"]*)">([^<]*)<\/span>/g)]
     .filter(([, title]) => title.includes('proxy.invalid'));
   assert.deepEqual(cells.map(([, title, value]) => [title === value, title.split(':')[0]]),
     schemes.map(scheme => [true, scheme]));

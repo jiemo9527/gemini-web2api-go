@@ -34,6 +34,10 @@ func maskKey(k string) string {
 
 // Run 是进程入口，由根目录的 main.go 调用。
 func Run() {
+	if len(os.Args) == 2 && os.Args[1] == proxyExitIPWorkerArg {
+		runProxyExitIPWorker()
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == proxyCheckWorkerArg {
 		runProxyHealthWorker()
 		return

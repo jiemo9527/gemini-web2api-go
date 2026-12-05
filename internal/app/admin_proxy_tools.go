@@ -286,6 +286,18 @@ func handleAdminProxyCheck(w http.ResponseWriter, r *http.Request, id int64) {
 		}
 		result["error"] = msg
 	}
+	// Keep Gemini reachability distinct from the optional echo service. The same
+	// semaphore bounds both operations, and neither writes runtime/account health.
+	if err == nil {
+		ipCtx, ipCancel := context.WithTimeout(r.Context(), 4*time.Second)
+		ip, ipErr := proxyExitIPFn(ipCtx, chosen.URL)
+		ipCancel()
+		if ipErr == nil && validExitIP(ip) != "" {
+			result["exit_ip"] = validExitIP(ip)
+		} else {
+			result["exit_ip_error"] = "出口 IP 获取失败"
+		}
+	}
 	writeJSON(w, 200, result)
 }
 

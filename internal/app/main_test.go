@@ -12,6 +12,10 @@ import (
 // hasCookie() 现在只看 cookie 池，也就是要查 DB；不接管 cfg.DBPath 的话
 // getDB() 会去开真实的 ./data/gemini.db，测试就会读写生产数据。
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == proxyExitIPWorkerArg {
+		runProxyExitIPWorker()
+		os.Exit(0)
+	}
 	if len(os.Args) == 2 && os.Args[1] == proxyCheckWorkerArg {
 		runProxyHealthWorker()
 		os.Exit(0)

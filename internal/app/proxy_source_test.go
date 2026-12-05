@@ -2,6 +2,7 @@ package app
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -84,6 +85,9 @@ func withProxySourceEnv(t *testing.T, verify func(string) error) {
 	clean()
 	proxyDemandAt.Store(time.Now().Unix())
 	oldV, oldP := verifyProxyFn, probeProxyFn
+	oldIP := proxyExitIPFn
+	proxyExitIPFn = func(context.Context, string) (string, error) { return "8.8.4.4", nil }
+	t.Cleanup(func() { proxyExitIPFn = oldIP })
 	if verify == nil {
 		verify = func(string) error { return nil }
 	}

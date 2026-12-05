@@ -460,6 +460,79 @@
     .table-scroll { overflow: visible; }
     .pager { justify-content: center; }
   }
+  /* Proxy operations use the actual content container, not fixed wide column sums. */
+  :root { --sb-w: 208px; --topbar-h: 54px; }
+  .sidebar nav button { padding-block: 9px; }
+  .modal { border-radius: 16px; }
+  main.proxy-page { padding: 4px 18px 12px; }
+  .proxy-workbench { display:flex; flex-direction:column; gap:10px; height:calc(100dvh - var(--topbar-h) - 16px); min-height:0; }
+  .proxy-workbench .panel { margin:0; padding:14px 16px; border-radius:12px; }
+  .proxy-workbench .btn { border-radius:8px; padding:6px 10px; font-size:12px; min-height:32px; }
+  .proxy-sources { flex:none; max-height:35%; overflow:auto; }
+  .proxy-sources > summary { display:flex; align-items:center; gap:12px; cursor:pointer; min-height:24px; list-style:none; }
+  .proxy-sources > summary::before { content:'▸'; color:var(--muted); }
+  .proxy-sources[open] > summary::before { content:'▾'; }
+  .proxy-sources > summary .hint:last-child { margin-left:auto; }
+  .source-toolbar { display:flex; justify-content:space-between; align-items:center; gap:8px; margin:12px 0 4px; }
+  .source-row { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) auto; gap:12px; align-items:center; padding:12px 0; border-top:1px solid var(--outline-soft); }
+  .source-identity { min-width:0; display:grid; gap:3px; }
+  .source-row .actions { flex-wrap:nowrap; }
+  .proxy-pool { display:flex; flex-direction:column; flex:1; min-height:0; container:proxy-pool / inline-size; }
+  .proxy-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:10px; }
+  .proxy-heading h2 { margin:0; justify-content:flex-start; gap:8px; font-size:16px; min-height:24px; }
+  .proxy-toolbar { padding:8px 0; border-top:1px solid var(--outline-soft); border-bottom:1px solid var(--outline-soft); gap:8px; }
+  .proxy-toolbar label { display:flex; gap:6px; align-items:center; font-size:12px; white-space:nowrap; }
+  .proxy-help { margin-left:auto; font-size:12px; color:var(--muted); }
+  .proxy-help summary { cursor:pointer; }
+  .proxy-help[open] { flex-basis:100%; }
+  .proxy-import-summary { flex:none; padding:6px 0; }
+  .proxy-import-summary .body > strong { display:none; }
+  .proxy-import-summary .body { display:flex; gap:12px; flex-wrap:wrap; }
+  .proxy-import-summary details[open] { flex-basis:100%; max-height:100px; overflow:auto; }
+  .proxy-list { flex:1; min-height:0; overflow:auto; }
+  .proxy-table { table-layout:fixed; }
+  .proxy-table th { position:sticky; top:0; background:var(--card); z-index:1; padding:9px 6px; }
+  .proxy-table td { padding:10px 6px; vertical-align:middle; }
+  .proxy-name { min-width:0; }
+  .proxy-name strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:500; }
+  .proxy-url { display:block; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:2px; }
+  .proxy-result { white-space:pre-line; font-family:var(--mono); font-size:12px; }
+  .proxy-actions .actions { display:grid; grid-template-columns:1fr 1fr; gap:5px; }
+  .proxy-actions .btn { text-align:center; padding-inline:6px; }
+  .proxy-row-error { font-size:11px; color:var(--fail); }
+  .proxy-row-error[open] { max-height:90px; overflow:auto; }
+  .proxy-action-menu { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .proxy-action-menu .btn { text-align:center; }
+  @container proxy-pool (max-width: 740px) {
+    .proxy-table colgroup, .proxy-table thead { display:none; }
+    .proxy-table, .proxy-table tbody { display:block; width:100%; }
+    .proxy-table tr { display:grid; grid-template-columns:64px minmax(0,1fr) 118px; gap:4px 8px; padding:10px 0; border-bottom:1px solid var(--outline-soft); }
+    .proxy-table td { padding:2px 0; border:0; min-width:0; }
+    .proxy-table td:nth-child(1) { grid-row:1;grid-column:1; }
+    .proxy-table td:nth-child(2) { grid-row:1;grid-column:2; }
+    .proxy-table td:nth-child(3) { grid-row:2;grid-column:2; }
+    .proxy-table td:nth-child(4) { grid-row:3;grid-column:2 / 4; }
+    .proxy-table td:nth-child(5) { grid-row:1;grid-column:3; }
+    .proxy-table td[colspan] { grid-column:1 / -1; }
+    .proxy-heading { flex-wrap:wrap; }
+  }
+  @media (max-width:900px) {
+    main.proxy-page { padding:4px 12px 12px; }
+    .proxy-workbench { height:calc(100dvh - 148px); min-height:360px; }
+    .source-row { grid-template-columns:minmax(0,1fr) auto; }
+    .source-row > div:nth-child(2),.source-row > div:nth-child(3) { grid-column:1; }
+    .source-row > .actions { grid-column:2;grid-row:1 / 4; }
+  }
+  @media (max-width:480px) {
+    .proxy-workbench .panel { padding:10px; }
+    .proxy-workbench { height:auto; min-height:0; }
+    .proxy-list { max-height:70dvh; flex:none; }
+    .proxy-sources { max-height:40dvh; }
+    .proxy-toolbar { gap:6px; }
+    #proxyCheckProgress { flex-basis:100%; }
+    .proxy-sources > summary { gap:8px; flex-wrap:wrap; }
+  }
+  @media (pointer:coarse) { .proxy-workbench .btn { min-height:44px; } }
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; animation: none !important; }
   }
@@ -724,126 +797,45 @@ const pages = {
   proxies: async () => {
     const [data, srcData] = await Promise.all([api('api/proxies'), api('api/proxy-sources')]);
     const sources = srcData.items || [];
-    const srcName = {};
-    sources.forEach(s => { srcName[s.id] = s.name; });
-    return `
-      <div class="panel">
-        <h2>API 提取源
-          <span class="controls"><button class="btn" onclick="addProxySource()">+ 添加提取源</button></span>
-        </h2>
-        <details class="note">
-          <summary>滚动提取短效 IP：错开入池、坏了就丢</summary>
-          <div class="body">
-            填一个返回 <code>ip:port</code> 列表的提取链接（纯文本每行一个，或 JSON；也认
-            <code>ip:port:user:pass</code>、<code>user:pass@ip:port</code>）。链接里的 <code>num</code> 会按「每批个数」自动改写。<br>
-            <b>滚动提取</b>：每隔「提取间隔」提一批，池子满了就停；可用的不到 2 个时提前补。各批入池时间错开，不会整池同时过期。<br>
-            <b>坏了就丢</b>：入池前验活一次，不过直接丢；后台每隔「探测间隔」对每个 IP 做一次 CONNECT 握手，被拒或超时就删；
-            真实请求失败一次也删，请求本身换 IP 重试。<br>
-            <b>两段到期</b>：过了「软到期」不再分配新请求，过了「硬到期」删除。挑 IP 时优先最新提取的。<br>
-            <b>空闲缩池</b>：超过「空闲判定」没有真实请求时只维持「空闲时保留」个，请求一来立刻补回上限。验活和探测都不请求页面，流量很小。<br><br>
-            配了启用中的提取源后，即使池子暂时为空也<b>不会退回直连</b>（除非在设置里打开「无可用代理时退回直连」）。
-            提取 API 本身直连调用，代理商要求白名单的话加本机出口 IP。
-          </div>
-        </details>
-        <div class="table-scroll">
-          <table>
-            <colgroup>
-              <col style="width:48px"><col style="width:110px"><col style="min-width:160px">
-              <col style="width:80px"><col style="width:96px"><col style="width:190px">
-              <col style="width:96px"><col style="width:330px">
-            </colgroup>
-            <thead><tr>
-              <th class="nw">ID</th><th class="nw">名称</th><th>提取 API</th><th class="nw">状态</th>
-              <th class="nw">可用 / 上限</th><th class="nw">节奏</th><th class="nw">最近提取</th><th class="nw">操作</th>
-            </tr></thead>
-            <tbody>${sources.map(s => `
-              <tr>
-                <td class="num nw">${s.id}</td>
-                <td class="truncate" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}</td>
-                <td class="pre truncate" title="${escapeHtml(s.api_url)}">${escapeHtml(maskSecretURL(s.api_url))}</td>
-                <td class="nw">${s.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}</td>
-                <td class="num nw" title="${t('已软到期、等删除')}: ${s.retired || 0}">${s.active < Math.min(2, s.target) && s.enabled ? '<span class="badge warn">' + s.active + ' / ' + s.target + '</span>' : s.active + ' / ' + s.target}${s.idle && s.enabled ? ' <span class="badge muted" title="' + t('空闲中，只维持') + ' ' + s.idle_pool + '">' + t('空闲') + '</span>' : ''}${s.retired ? ' <span class="muted" style="font-size:12px">+' + s.retired + '</span>' : ''}</td>
-                <td class="nw" style="font-size:12px" title="${t('每批')} ${s.batch_size} · ${t('间隔')} ${fmtDuration(s.fetch_interval_sec)} · ${t('软/硬到期')} ${s.soft_ttl_sec ? fmtDuration(s.soft_ttl_sec) : '∞'}/${s.hard_ttl_sec ? fmtDuration(s.hard_ttl_sec) : '∞'} · ${t('探测')} ${s.probe_interval_sec ? fmtDuration(s.probe_interval_sec) : t('关')}">${s.batch_size}${LANG === 'en' ? '/' : ' 个/'}${fmtDuration(s.fetch_interval_sec)} · ${s.soft_ttl_sec ? fmtDuration(s.soft_ttl_sec) : '∞'}/${s.hard_ttl_sec ? fmtDuration(s.hard_ttl_sec) : '∞'}</td>
-                <td class="pre truncate" title="${escapeHtml(s.last_error || '')}">${s.last_fetch ? fmtAgoTs(s.last_fetch) : '—'}${s.last_error ? ' <span class="badge fail">' + escapeHtml(s.last_error) + '</span>' : ''}</td>
-                <td class="nw">
-                  <span class="actions">
-                    <button class="btn muted" onclick="refreshProxySource(${s.id}, false)">立即提取</button>
-                    <button class="btn muted" onclick="refreshProxySource(${s.id}, true)">换一批</button>
-                    <button class="btn muted" onclick="testProxySource(${s.id})">测试</button>
-                    <button class="btn muted" onclick="editProxySource(${s.id})">编辑</button>
-                    <button class="btn muted" onclick="toggleProxySource(${s.id})">${s.enabled ? '禁用' : '启用'}</button>
-                    <button class="btn danger" onclick="delProxySource(${s.id})">删除</button>
-                  </span>
-                </td>
-              </tr>`).join('') || '<tr><td colspan="8" class="empty">还没有提取源。代理商给的是提取链接就点「+ 添加提取源」。</td></tr>'}
-            </tbody>
-          </table>
+    const items = data.items || [];
+    const srcName = Object.fromEntries(sources.map(s => [s.id, s.name]));
+    return `<div id="proxyWorkbench" class="proxy-workbench">
+      <details class="panel proxy-sources" id="proxySources">
+        <summary><strong>${t('API 提取源')}</strong><span class="hint"><span>${sources.length}</span> <span>${t('个提取源')}</span> · <span>${sources.filter(s => s.enabled).length}</span> <span>${t('已启用')}</span></span><span class="hint">${t('展开管理')}</span></summary>
+        <div class="source-body">
+          <div class="source-toolbar"><span class="hint">${t('滚动提取短效 IP：错开入池、坏了就丢')}</span><button class="btn" onclick="addProxySource()">${t('+ 添加提取源')}</button></div>
+          ${sources.map(s => `<article class="source-row">
+            <div class="source-identity"><strong>${escapeHtml(s.name)}</strong><span class="pre truncate" title="${escapeHtml(maskSecretURL(s.api_url))}">${escapeHtml(maskSecretURL(s.api_url))}</span></div>
+            <div><span class="badge ${s.enabled ? 'ok' : 'muted'}">${t(s.enabled ? '已启用' : '已禁用')}</span> <span class="hint">${s.active} / ${s.target} · ${s.batch_size} / ${fmtDuration(s.fetch_interval_sec)}</span></div>
+            <div class="hint">${t('最近提取')} ${s.last_fetch ? fmtAgoTs(s.last_fetch) : '—'}<div>${t('软/硬到期')} ${s.soft_ttl_sec ? fmtDuration(s.soft_ttl_sec) : '∞'} / ${s.hard_ttl_sec ? fmtDuration(s.hard_ttl_sec) : '∞'}${s.idle ? ' · ' + t('空闲') : ''}</div>${s.last_error ? '<div class="err clamp2">' + escapeHtml(s.last_error) + '</div>' : ''}</div>
+            <div class="actions"><button class="btn muted" onclick="refreshProxySource(${s.id}, false)">${t('立即提取')}</button><button class="btn muted" onclick="proxySourceActions(${s.id}, ${!!s.enabled})">${t('更多')}</button></div>
+          </article>`).join('') || `<div class="hint">${t('还没有提取源。代理商给的是提取链接就点「+ 添加提取源」。')}</div>`}
         </div>
-      </div>
-      <div id="proxyPool" class="panel page-fill" style="height:auto; min-height:320px">
-        <h2>代理池
-          <span class="controls">
-            <button class="btn" onclick="addProxy()">+ 添加代理</button>
-            <button class="btn" onclick="importProxies()">批量追加</button>
-          </span>
-        </h2>
-        <details class="note">
-          <summary>每个代理是一个独立 IP slot</summary>
-          <div class="body">
-            每个代理享有独立的并发 / RPM / RPH 配额，<b>配越多代理，总容量线性放大</b>。
-            请求会自动找有空位的代理，都满则返回 HTTP 429。失败 5 次自动熔断，
-            「重置」可手动恢复。<br><br>
-            注意：配了至少一个代理后<b>默认不会再退回直连</b>，避免代理满了把主机 IP 也打爆；
-            要可用性优先可以在「设置」页打开「无可用代理时退回直连」。熔断的代理默认歇
-            120 分钟自动放回池子（实测被拦的出口 106-121 分钟自恢复），也可以在这里手动重置。
-            实测单个出口打 80-180 次就会被 Google 拦，所以扩容只能靠加出口。
-          </div>
-        </details>
-        <section id="proxyImportResult" class="hint" style="margin-bottom:12px" aria-label="批量追加结果" aria-live="polite" hidden></section>
-        <div class="controls" style="margin-bottom:8px">
-          <label><input id="proxySelectAll" type="checkbox" onchange="selectAllProxies(this.checked)"> <span>全选可见代理</span></label>
-          <button id="proxyCheckSelected" class="btn muted" onclick="checkSelectedProxies()">测选中</button>
-          <button id="proxyCheckAll" class="btn muted" onclick="checkAllProxies()">测全部</button>
+      </details>
+      <section id="proxyPool" class="panel proxy-pool">
+        <header class="proxy-heading"><div><h2>${t('代理节点')} <span class="hint">${items.length}</span></h2><span class="hint">${t('选择节点，检查连通性与真实出口')}</span></div><div class="controls"><button class="btn muted" onclick="addProxy()">${t('+ 添加代理')}</button><button class="btn" onclick="importProxies()">${t('批量追加')}</button></div></header>
+        <section id="proxyImportResult" class="hint proxy-import-summary" aria-label="批量追加结果" aria-live="polite" hidden></section>
+        <div class="proxy-toolbar controls">
+          <label><input id="proxySelectAll" type="checkbox" onchange="selectAllProxies(this.checked)"> <span>${t('全选可见代理')}</span></label>
+          <button id="proxyCheckSelected" class="btn muted" onclick="checkSelectedProxies()">${t('测选中')}</button><button id="proxyCheckAll" class="btn muted" onclick="checkAllProxies()">${t('测全部')}</button>
           <span id="proxyCheckProgress" class="hint" role="status"></span>
+          <details class="proxy-help"><summary>${t('测活说明')}</summary><p class="hint">${t('检测 Gemini TLS 连通性，再经同一代理查询出口 IP；不使用 Cookie，不生成内容，不改变节点状态。TLS 最多 10 秒，出口查询最多 4 秒。')}</p></details>
         </div>
-        <p class="hint">测活仅做隧道连接和 TLS 握手，单节点限时 10 秒，包含显式选中的禁用节点。</p>
-        <div class="table-scroll">
-          <table>
-            <colgroup>
-              <col style="width:76px"><col style="width:180px"><col>
-              <col style="width:88px"><col style="width:160px"><col style="width:64px"><col style="width:180px">
-              <col style="width:180px"><col style="width:240px">
-            </colgroup>
-            <thead><tr>
-              <th class="nw">ID</th><th class="nw">名称</th><th>代理 URL</th><th class="nw">状态</th>
-              <th class="nw">来源 / 到期</th><th class="nw">失败</th><th class="nw">最近错误</th><th class="nw">测活结果</th><th class="nw">操作</th>
-            </tr></thead>
-            <tbody>${(data.items || []).map(p => `
-              <tr>
-                <td class="num nw"><label><input type="checkbox" aria-label="${t('选择代理')} #${p.id}" data-proxy-select="${p.id}" onchange="selectProxy(${p.id}, this.checked)"> ${p.id}</label></td>
-                <td class="proxy-name truncate" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</td>
-                <td class="pre truncate" title="${escapeHtml(maskProxyAuth(p.url))}">${escapeHtml(maskProxyAuth(p.url))}</td>
-                <td class="nw">${p.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge muted">已禁用</span>'}</td>
-                <td class="nw">${p.source_id ? '<span class="badge muted" title="' + escapeHtml(srcName[p.source_id] || '') + '">' + t('自动') + ' #' + p.source_id + '</span> ' + (p.soft_expires_at && p.soft_expires_at <= Date.now() / 1000 ? '<span class="badge muted">' + t('退役中') + '</span> ' : '') + (p.expires_at ? fmtLeftTs(p.expires_at) : '') : '<span class="muted">' + t('手工') + '</span>'}</td>
-                <td class="num nw">${p.fail_count > 0 ? '<span class="badge fail">' + p.fail_count + '</span>' : p.fail_count}</td>
-                <td class="pre truncate" title="${escapeHtml(t(p.last_error || ''))}">${escapeHtml(t(p.last_error) || '—')}</td>
-                <td data-proxy-result="${p.id}">—</td>
-                <td class="nw">
-                  <span class="actions">
-                    <button class="btn muted" data-proxy-check onclick="checkProxies([${p.id}])">测活</button>
-                    <button class="btn muted" onclick="toggleProxy(${p.id})">${p.enabled ? '禁用' : '启用'}</button>
-                    <button class="btn muted" onclick="resetProxy(${p.id})">重置</button>
-                    <button class="btn danger" onclick="delProxy(${p.id})">删除</button>
-                  </span>
-                </td>
-              </tr>`).join('') || '<tr><td colspan="9" class="empty">还没有代理。点「+ 添加代理」加一个。</td></tr>'}
-            </tbody>
+        <div class="proxy-list" tabindex="0" role="region" aria-label="代理节点">
+          <table class="proxy-table"><colgroup><col style="width:64px"><col><col style="width:150px"><col style="width:200px"><col style="width:124px"></colgroup>
+            <thead><tr><th>ID</th><th>${t('名称 / 连接')}</th><th>${t('状态 / 来源')}</th><th>${t('出口 IP / 测活')}</th><th>${t('操作')}</th></tr></thead>
+            <tbody>${items.map(p => `<tr data-proxy-row="${p.id}">
+              <td class="num"><label><input type="checkbox" aria-label="${t('选择代理')} #${p.id}" data-proxy-select="${p.id}" onchange="selectProxy(${p.id}, this.checked)"> ${p.id}</label></td>
+              <td class="proxy-name"><strong title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</strong><span class="pre proxy-url" title="${escapeHtml(maskProxyAuth(p.url))}">${escapeHtml(maskProxyAuth(p.url))}</span>${p.last_error ? '<details class="proxy-row-error"><summary>' + t('最近错误') + ' · ' + p.fail_count + '</summary><span class="hint">' + escapeHtml(t(p.last_error)) + '</span></details>' : ''}</td>
+              <td><span class="badge ${p.enabled ? 'ok' : 'muted'}">${t(p.enabled ? '已启用' : '已禁用')}</span><div class="hint">${p.source_id ? escapeHtml(srcName[p.source_id] || t('自动') + ' #' + p.source_id) + (p.expires_at ? ' · ' + fmtLeftTs(p.expires_at) : '') : t('手工')}${p.fail_count ? ' · ' + t('失败') + ' ' + p.fail_count : ''}</div></td>
+              <td class="proxy-result" data-proxy-result="${p.id}">${escapeHtml(proxyResultText(p.id))}</td>
+              <td class="proxy-actions"><div class="actions"><button class="btn muted" data-proxy-check onclick="checkProxies([${p.id}])">${t('测活')}</button><button class="btn muted" onclick="proxyNodeActions(${p.id}, ${!!p.enabled})">${t('更多')}</button></div></td>
+            </tr>`).join('') || `<tr><td colspan="5" class="empty">${t('还没有代理。点「+ 添加代理」加一个。')}</td></tr>`}</tbody>
           </table>
         </div>
-      </div>
-    `;
+      </section>
+    </div>`;
   },
-
   cookies: async () => {
     const data = await api('api/cookies');
     const items = data.items || [];
@@ -1438,6 +1430,27 @@ async function resetProxy(id) {
   await refreshPage();
 }
 
+function proxyActionMenu(title, actions) {
+  return buildModal({ title, submitText: '关闭', bodyHTML: '<div class="proxy-action-menu">' + actions.map(a => `<button class="btn ${a.danger ? 'danger' : 'muted'}" data-proxy-menu="${a.key}">${escapeHtml(t(a.label))}</button>`).join('') + '</div>',
+    onReady: overlay => { overlay.querySelectorAll('[data-proxy-menu]').forEach(button => button.addEventListener('click', () => { const action = actions.find(a => a.key === button.dataset.proxyMenu); overlay.querySelector('[data-act=cancel]').click(); action.run(); })); }, onSubmit: () => true });
+}
+function proxyNodeActions(id, enabled) {
+  return proxyActionMenu(t('代理节点') + ' #' + id, [
+    {key:'toggle',label:enabled ? '禁用' : '启用',run:() => toggleProxy(id)},
+    {key:'reset',label:'重置失败计数',run:() => resetProxy(id)},
+    {key:'delete',label:'删除',danger:true,run:() => delProxy(id)},
+  ]);
+}
+function proxySourceActions(id, enabled) {
+  return proxyActionMenu(t('API 提取源') + ' #' + id, [
+    {key:'rotate',label:'换一批',run:() => refreshProxySource(id,true)},
+    {key:'test',label:'测试',run:() => testProxySource(id)},
+    {key:'edit',label:'编辑',run:() => editProxySource(id)},
+    {key:'toggle',label:enabled ? '禁用' : '启用',run:() => toggleProxySource(id)},
+    {key:'delete',label:'删除',danger:true,run:() => delProxySource(id)},
+  ]);
+}
+
 // ─── 代理池批量操作 ────────────────────────────────────────────────────────
 let proxyImportResult = null;
 let proxyImportPending = false;
@@ -1544,6 +1557,28 @@ async function importProxies() {
   });
 }
 
+let proxyLayoutObserver = null;
+function fitProxyWorkbench() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const box = document.getElementById('proxyWorkbench');
+  if (!box || currentPage !== 'proxies') return;
+  if (innerWidth <= 480) { box.style.height = 'auto'; return; }
+  const bottom = window.visualViewport ? window.visualViewport.height + window.visualViewport.offsetTop : innerHeight;
+  box.style.height = Math.max(280, bottom - box.getBoundingClientRect().top - 12) + 'px';
+}
+function watchProxyLayout() {
+  if (proxyLayoutObserver) proxyLayoutObserver.disconnect();
+  if (typeof ResizeObserver !== 'undefined') {
+    proxyLayoutObserver = new ResizeObserver(fitProxyWorkbench);
+    document.querySelectorAll('.topbar,.sidebar').forEach(el => proxyLayoutObserver.observe(el));
+  }
+  fitProxyWorkbench();
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('resize',fitProxyWorkbench);
+  window.visualViewport?.addEventListener('resize',fitProxyWorkbench);
+}
+
 function currentProxyPool() {
   return currentPage === 'proxies' ? document.getElementById('proxyPool') : null;
 }
@@ -1611,11 +1646,18 @@ function renderProxySelection(pool) {
   for (const button of pool.querySelectorAll('[data-proxy-check]')) button.disabled = running;
 }
 
+function proxyResultText(id) {
+  const result = proxyCheckResults.get(id);
+  if (!result) return t('未测活');
+  if (!result.ok) return t(result.message);
+  return fmt.ms(result.latency) + '\n' + (result.exitIP || t('出口 IP 获取失败'));
+}
+
 function renderProxyCheckResult(pool, id) {
   const cell = pool.querySelector(`[data-proxy-result="${id}"]`);
   if (!cell) return;
-  const result = proxyCheckResults.get(id);
-  cell.textContent = !result ? '—' : result.ok ? fmt.ms(result.latency) : t(result.message);
+  const text = proxyResultText(id);
+  if (cell.textContent !== text) cell.textContent = text;
 }
 
 function renderProxyCheckProgress(pool) {
@@ -1671,7 +1713,7 @@ async function probeProxy(id) {
     if (!response.ok) return { message: '测活请求失败' };
     const result = await response.json();
     if (result?.id === id) {
-      if (result.ok === true && Number.isFinite(result.latency_ms)) return { ok: true, latency: result.latency_ms };
+      if (result.ok === true && Number.isFinite(result.latency_ms)) return { ok: true, latency: result.latency_ms, exitIP: typeof result.exit_ip === 'string' && /^[0-9a-fA-F:.]+$/.test(result.exit_ip) ? result.exit_ip : '' };
       if (result.ok === false) {
         return { message: proxyCheckMessages.has(result.error) ? result.error : '隧道或 TLS 握手失败' };
       }
@@ -1712,10 +1754,10 @@ async function checkProxies(ids) {
         for (const id of queued) proxyCheckResults.set(id, { message: '测活已取消' });
         renderLogin();
       }
-      const visiblePool = currentProxyPool();
-      if (visiblePool) {
-        renderProxyCheckResult(visiblePool, id);
-        renderProxyCheckProgress(visiblePool);
+      const pool = currentProxyPool();
+      if (pool && pool.querySelector(`[data-proxy-result="${id}"]`)) {
+        renderProxyCheckResult(pool, id);
+        renderProxyCheckProgress(pool);
       }
     }
   }
@@ -2552,8 +2594,10 @@ async function switchPage(name, force = false) {
   }
   clearTimeout(slow);
   if (seq !== pageSeq) return;   // 期间又点了别的页，丢弃这次结果
+  main.classList.toggle('proxy-page', name === 'proxies');
   main.innerHTML = html;
-  if (name === 'proxies') renderProxyPoolActions();
+  if (name === 'proxies') { renderProxyPoolActions(); watchProxyLayout(); }
+  else if (proxyLayoutObserver) proxyLayoutObserver.disconnect();
   if (name === 'about') renderUpdate();
   if (name === 'cookies') {
     main.querySelectorAll('[data-cookie-edit]').forEach(btn => {
@@ -3014,6 +3058,19 @@ function renderUpdate() {
 // I18N_EN 词典替换成英文；切回中文时从 ZH_ORIG 里恢复原文。渲染逻辑一行不用改，
 // 只在最外面套一层翻译。插值文案（带数字/名字的）不精确匹配、保持中文，属可接受。
 const I18N_EN = {
+  "个提取源": "sources",
+  "展开管理": "Manage sources",
+  "更多": "More",
+  "代理节点": "Proxy nodes",
+  "选择节点，检查连通性与真实出口": "Select nodes to check connectivity and actual egress",
+  "测活说明": "About checks",
+  "检测 Gemini TLS 连通性，再经同一代理查询出口 IP；不使用 Cookie，不生成内容，不改变节点状态。TLS 最多 10 秒，出口查询最多 4 秒。": "Checks Gemini TLS then queries egress IP through the same proxy. No cookies, generation or status changes. TLS up to 10s; IP lookup up to 4s.",
+  "名称 / 连接": "Name / connection",
+  "状态 / 来源": "Status / source",
+  "出口 IP / 测活": "Egress IP / check",
+  "未测活": "Not checked",
+  "出口 IP 获取失败": "Egress IP unavailable",
+
   'Cookie 已失效（页面没有登录态），请重新导入': 'Cookie expired (page has no login state); re-import it',
   'Cookie 已失效（跳转到登录页），请重新导入': 'Cookie expired (redirected to sign-in); re-import it',
   '出口连接失败，请稍后重试': 'Proxy connection failed; retry later',
