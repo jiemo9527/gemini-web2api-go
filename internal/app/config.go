@@ -77,6 +77,16 @@ type Config struct {
 	// 重试。0 = 关（默认）。总超时（request_timeout_sec）管不到"首字节到了但之后挂着"，
 	// 这个补那个缺口。只老协议（StreamGenerate）生效，见 gemini.go 的 readBodyWithIdle。
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
+	// 超长对话压缩（fork）：prompt 超过上限时，把较早的历史交给这个 OpenAI 兼容模型
+	// 总结，而不是回 400。base_url 形如 http://host:8317/v1。也可用环境变量
+	// COMPRESS_BASE_URL / COMPRESS_API_KEY / COMPRESS_MODEL / COMPRESS_FALLBACK_MODELS。
+	// 不配就不压缩，见 compact.go。
+	CompressBaseURL string `json:"compress_base_url"`
+	CompressAPIKey  string `json:"compress_api_key"`
+	CompressModel   string `json:"compress_model"`
+	// 逗号分隔的备选压缩模型，主模型失败时按顺序用。
+	CompressFallbackModels string `json:"compress_fallback_models"`
+	CompressTimeoutSec     int    `json:"compress_timeout_sec"`
 }
 
 var (

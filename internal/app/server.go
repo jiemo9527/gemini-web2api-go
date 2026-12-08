@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const Version = "4.34.1-jm.4"
+const Version = "4.34.1-jm.5"
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	body, _ := json.Marshal(data)
@@ -309,6 +309,8 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 超过单请求上限时先压缩较早的历史（配了压缩模型才会动），见 compact.go。
+	messages = compactForRequest(messages, tools, req["tool_choice"], modelCfg, len(images) > 0)
 	prompt, latest := messagesToPrompt(messages, tools, req["tool_choice"])
 	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "empty prompt"}})
@@ -551,6 +553,8 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 超过单请求上限时先压缩较早的历史（配了压缩模型才会动），见 compact.go。
+	messages = compactForRequest(messages, tools, req["tool_choice"], modelCfg, len(images) > 0)
 	prompt, latest := messagesToPrompt(messages, tools, req["tool_choice"])
 	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "empty input"}})

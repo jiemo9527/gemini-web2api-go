@@ -451,6 +451,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				UpstreamModel: mde.Reported, TotalMs: time.Since(t0).Milliseconds(),
 				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, err
 		}
+		// 自动代理（提取型短效 IP）请求中途断开：当出口失败，交给上层换出口（同 gemini.go）。
+		if err != nil && pickedOK && p.SourceID > 0 && isMidStreamTransportErr(err) && !isProxyError(err) {
+			err = &ProxyError{Proxy: proxyURL, Err: err}
+		}
 		if err != nil || statusCode != 200 || !hasContentFrame(string(raw)) {
 			if err == nil && statusCode == 200 {
 				lastErr = fmt.Errorf("续接无内容帧（会话可能已失效，raw %d 字节）", len(raw))
@@ -464,6 +468,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				recordProxyResult(p.ID, false, lastErr.Error())
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
+				break
+			}
+			// 出口连不上：同一个出口上重试没用，交给 callGeminiConv 换出口。
+			if pickedOK && isProxyError(err) {
 				break
 			}
 			if !retryAfterTimeout(err) {
@@ -624,14 +632,40 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			}
 		}
 		res, err = runConversationTurn(prompt, mc, conv, onDelta, onReasoning)
-		// 新会话的出口被拦：同一个号换个出口再建会话。上游还没动，不占换号次数。
-		var blocked *exitBlockedError
-		if fresh && errors.As(err, &blocked) && exitRetries < maxProxyRetries {
+		// 出口连不上（代理断开 / CONNECT 失败 / 提取代理中途死掉）或出口被拦：熔断那个出口，
+		// 同一个号换个出口再来，不占换号次数。已经往客户端吐过内容就不能重来。
+		// 以前只处理「被拦」，代理断开直接变成客户端看到的 502。
+		if (isProxyError(err) || isExitBlocked(err) || (!fresh && isMidStreamTransportErr(err))) &&
+			exitRetries < maxProxyRetries && convNothingEmitted(res) {
 			exitRetries++
-			avoid[blocked.ProxyID] = true
-			if a := accountByID(conv.accountID); a != nil && a.Status == "enabled" {
-				retryAcct = a // 换出口不换号
+			badProxy := conv.proxyID
+			var blocked *exitBlockedError
+			if errors.As(err, &blocked) && blocked.ProxyID > 0 {
+				badProxy = blocked.ProxyID
+			} else if res != nil && res.ProxyID > 0 {
+				badProxy = res.ProxyID
 			}
+			if badProxy > 0 {
+				avoid[badProxy] = true
+			}
+			if fresh {
+				if a := accountByID(conv.accountID); conv.isLogin && a != nil && a.Status == "enabled" {
+					retryAcct = a // 换出口不换号
+				}
+			} else {
+				// 续接轮的出口坏了：续接状态绑在原出口上、上游是否已推进也说不准，
+				// 改成新会话全量重发（同一个号、换出口）。
+				logf("[conv] 续接轮出口失败，改为新会话全量重发：%v", err)
+				fresh = true
+				prompt, _ = messagesToPrompt(messages, tools, toolChoice)
+				if budget := rtCfg().MaxPromptBytes; budget > 0 && len(prompt) > budget {
+					return "", nil, res, err
+				}
+				if a := accountByID(conv.accountID); conv.isLogin && a != nil && a.Status == "enabled" {
+					retryAcct = a
+				}
+			}
+			logf("[proxy] 多轮出口失败，换一个出口重试（%d/%d）：%v", exitRetries, maxProxyRetries, err)
 			try--
 			continue
 		}
@@ -683,6 +717,11 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		convPut(keys[len(keys)-1], conv)
 	}
 	return text, toolCalls, res, nil
+}
+
+// convNothingEmitted：这一轮还没往客户端吐过任何内容（正文和思考链都算），可以安全重来。
+func convNothingEmitted(res *StreamResult) bool {
+	return res == nil || (res.Emitted == "" && res.EmittedReasoning == "")
 }
 
 // runConversationTurn is the upstream seam used by continuation regression tests.

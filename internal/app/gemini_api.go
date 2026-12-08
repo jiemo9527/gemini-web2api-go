@@ -521,6 +521,7 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 		writeGeminiError(w, 400, err.Error())
 		return nil, false
 	}
+	messages = compactForRequest(messages, tools, toolChoice, modelCfg, len(images) > 0)
 	prompt, latest := messagesToPrompt(messages, tools, toolChoice)
 	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
 		writeGeminiError(w, 400, "contents is empty")
